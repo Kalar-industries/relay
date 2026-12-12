@@ -1,0 +1,22 @@
+[package]
+name = "relay"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Kalar-industries/relay"
+publish = false
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
+tray-icon = "0.27"
+tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "time", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.3"
+libc = "0.2"
+chrono = "0.4"
+
+[profile.dev]
+debug = 0

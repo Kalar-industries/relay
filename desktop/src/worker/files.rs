@@ -1,0 +1,269 @@
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const MAX_FILE: u64 = 1 << 20;
+
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub data: PathBuf,
+    pub launcher: PathBuf,
+    pub port: u16,
+}
+
+impl Paths {
+    pub fn config(&self) -> PathBuf {
+        self.data.join("config.yaml")
+    }
+
+    pub fn auth(&self) -> PathBuf {
+        self.data.join("auth")
+    }
+
+    pub fn settings(&self) -> PathBuf {
+        self.data.join("relay.json")
+    }
+}
+
+pub struct Secrets {
+    pub client_key: String,
+    pub management_key: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Settings {
+    automatic: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { automatic: true }
+    }
+}
+
+fn uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+fn private_dir(path: &Path) -> Result<(), String> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.file_type().is_dir() || meta.uid() != uid() {
+        return Err(format!(
+            "{} must be a directory owned by you",
+            path.display()
+        ));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn read_private(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} must be a private regular file owned by you",
+            path.display()
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_FILE {
+        return Err(format!("{} is too large", path.display()));
+    }
+    Ok(Some(raw))
+}
+
+fn write_private(path: &Path, raw: &[u8], replace: bool) -> Result<(), String> {
+    let target = if replace {
+        path.with_extension("tmp")
+    } else {
+        path.to_path_buf()
+    };
+    if replace {
+        let _ = fs::remove_file(&target);
+    }
+    let mut file: File = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target)
+        .map_err(|e| format!("{}: {e}", target.display()))?;
+    file.write_all(raw)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("{}: {e}", target.display()))?;
+    if replace {
+        fs::rename(&target, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn random_hex() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("random source: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn config_document(paths: &Paths, secrets: &Secrets) -> Value {
+    json!({
+        "config-version": 8,
+        "server": {"host": "127.0.0.1", "port": paths.port},
+        "access": {"api-keys": [secrets.client_key]},
+        "management": {"secret-key": secrets.management_key},
+        "oauth": {"auth-dir": paths.auth().to_string_lossy()},
+        "routing": {"strategy": "fill-first", "session-affinity": true},
+    })
+}
+
+fn parse_config(paths: &Paths, raw: &[u8]) -> Result<Secrets, String> {
+    let invalid = || {
+        format!(
+            "{} was not written by Relay; move it away to recreate",
+            paths.config().display()
+        )
+    };
+    let doc: Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
+    let text = |pointer: &str| {
+        doc.pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let secrets = Secrets {
+        client_key: text("/access/api-keys/0").ok_or_else(invalid)?,
+        management_key: text("/management/secret-key").ok_or_else(invalid)?,
+    };
+    if doc != config_document(paths, &secrets) {
+        return Err(invalid());
+    }
+    Ok(secrets)
+}
+
+pub fn prepare(paths: &Paths) -> Result<Secrets, String> {
+    private_dir(&paths.data)?;
+    private_dir(&paths.auth())?;
+    if let Some(raw) = read_private(&paths.config())? {
+        return parse_config(paths, &raw);
+    }
+    let secrets = Secrets {
+        client_key: random_hex()?,
+        management_key: random_hex()?,
+    };
+    let raw =
+        serde_json::to_vec_pretty(&config_document(paths, &secrets)).map_err(|e| e.to_string())?;
+    write_private(&paths.config(), &raw, false)?;
+    Ok(secrets)
+}
+
+pub fn load_automatic(paths: &Paths) -> bool {
+    read_private(&paths.settings())
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_slice::<Settings>(&raw).ok())
+        .unwrap_or_default()
+        .automatic
+}
+
+pub fn save_automatic(paths: &Paths, automatic: bool) -> Result<(), String> {
+    private_dir(&paths.data)?;
+    let raw = serde_json::to_vec(&Settings { automatic }).map_err(|e| e.to_string())?;
+    write_private(&paths.settings(), &raw, true)
+}
+
+pub fn launcher_ready(path: &Path) -> Result<(), String> {
+    let meta =
+        fs::metadata(path).map_err(|_| format!("launcher not found at {}", path.display()))?;
+    if !meta.is_file() || meta.mode() & 0o111 == 0 {
+        return Err(format!("{} is not an executable file", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub fn temp_paths(tag: &str) -> Paths {
+        let base =
+            std::env::temp_dir().join(format!("relay-worker-{tag}-{}", random_hex().unwrap()));
+        Paths {
+            data: base.join("Relay"),
+            launcher: base.join("cpa-launcher"),
+            port: 18327,
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o777
+    }
+
+    #[test]
+    fn prepare_creates_private_config_once() {
+        let paths = temp_paths("prepare");
+        fs::create_dir_all(paths.data.parent().unwrap()).unwrap();
+        let first = prepare(&paths).unwrap();
+        assert_eq!(mode(&paths.data), 0o700);
+        assert_eq!(mode(&paths.auth()), 0o700);
+        assert_eq!(mode(&paths.config()), 0o600);
+        assert_eq!(first.client_key.len(), 64);
+        assert_ne!(first.client_key, first.management_key);
+        let doc: Value = serde_json::from_slice(&fs::read(paths.config()).unwrap()).unwrap();
+        assert_eq!(doc.pointer("/routing/strategy"), Some(&json!("fill-first")));
+        assert_eq!(doc.pointer("/routing/session-affinity"), Some(&json!(true)));
+        assert_eq!(doc.pointer("/server/port"), Some(&json!(18327)));
+        let again = prepare(&paths).unwrap();
+        assert_eq!(again.client_key, first.client_key);
+        assert_eq!(again.management_key, first.management_key);
+        fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn prepare_refuses_foreign_or_public_config() {
+        let paths = temp_paths("foreign");
+        fs::create_dir_all(paths.data.parent().unwrap()).unwrap();
+        prepare(&paths).unwrap();
+        fs::set_permissions(paths.config(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(prepare(&paths).is_err());
+        fs::remove_file(paths.config()).unwrap();
+        write_private(&paths.config(), br#"{"config-version": 8}"#, false).unwrap();
+        assert!(prepare(&paths).is_err());
+        fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn automatic_setting_round_trips_privately() {
+        let paths = temp_paths("settings");
+        fs::create_dir_all(paths.data.parent().unwrap()).unwrap();
+        assert!(load_automatic(&paths));
+        save_automatic(&paths, false).unwrap();
+        assert!(!load_automatic(&paths));
+        assert_eq!(mode(&paths.settings()), 0o600);
+        save_automatic(&paths, true).unwrap();
+        assert!(load_automatic(&paths));
+        fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
+    }
+}

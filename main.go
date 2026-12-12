@@ -1,0 +1,237 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	"github.com/sirupsen/logrus"
+	"golang.org/x/crypto/bcrypt"
+)
+
+const maxConfigBytes = 4 << 20
+
+func main() {
+	path := flag.String("config", "", "private config path")
+	local := flag.Bool("local-model", false, "use embedded model catalogs")
+	watch := flag.Bool("exit-on-stdin-close", false, "stop when the desktop app closes its pipe")
+	flag.Parse()
+	syscall.Umask(0077)
+	logrus.SetOutput(io.Discard)
+	var lifetime io.Reader
+	if *watch {
+		lifetime = os.Stdin
+	}
+	if err := run(*path, *local, lifetime); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(path string, local bool, lifetime io.Reader) error {
+	snap, err := load(path)
+	if err != nil {
+		return err
+	}
+	auth, err := lockAuthDir(snap.cfg.AuthDir)
+	if err != nil {
+		return err
+	}
+	defer auth.Close()
+	if err = os.Unsetenv("MANAGEMENT_PASSWORD"); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "cpa-launcher-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	runtimePath := filepath.Join(dir, "runtime.yaml")
+	if err = os.WriteFile(runtimePath, []byte("{}\n"), 0600); err != nil {
+		return err
+	}
+	if err = config.SaveConfigPreserveComments(runtimePath, snap.cfg); err != nil {
+		return err
+	}
+	if local {
+		snap.cfg.Models = config.ModelCatalogs{Catalog: "embed", CodexCatalog: "embed", DevinCatalog: "embed"}
+	}
+	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	ctx, cancel := context.WithCancel(signals)
+	defer cancel()
+	if lifetime != nil {
+		go func() {
+			_, _ = io.Copy(io.Discard, lifetime)
+			cancel()
+		}()
+	}
+	var logins *loginManager
+	option := api.WithEngineConfigurator(func(engine *gin.Engine) {
+		logins = newLoginManager(ctx, engine, loginLifetime)
+		install(engine, snap, logins)
+	})
+	service, err := cliproxy.NewBuilder().WithConfig(snap.cfg).WithConfigPath(runtimePath).WithServerOptions(option).Build()
+	if err != nil {
+		return err
+	}
+	err = service.Run(ctx)
+	stopping := ctx.Err() != nil
+	cancel()
+	if logins != nil {
+		logins.wait()
+	}
+	if stopping && errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+func lockAuthDir(path string) (*os.File, error) {
+	dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		dir.Close()
+		return nil, fmt.Errorf("cannot lock auth directory for exclusive use: %w", err)
+	}
+	return dir, nil
+}
+
+type snapshot struct {
+	path       string
+	digest     [sha256.Size]byte
+	cfg        *config.Config
+	clientKeys [][]byte
+	management *managementKey
+	stale      atomic.Bool
+}
+
+func load(path string) (*snapshot, error) {
+	if path == "" {
+		return nil, errors.New("require -config")
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := readPrivate(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := config.ParseConfigBytes(raw)
+	if err != nil {
+		return nil, errors.New("config is not valid")
+	}
+	if cfg.Port < 1 || cfg.Port > 65535 || !filepath.IsAbs(cfg.AuthDir) || cfg.RemoteManagement.SecretKey == "" {
+		return nil, errors.New("require port, absolute auth directory and management secret")
+	}
+	snap := &snapshot{path: path, digest: sha256.Sum256(raw), cfg: cfg, management: &managementKey{hash: []byte(cfg.RemoteManagement.SecretKey)}}
+	for _, key := range cfg.APIKeys {
+		if strings.TrimSpace(key) != key || key == "" {
+			return nil, errors.New("client API keys must be non-empty without surrounding spaces")
+		}
+		if bcrypt.CompareHashAndPassword(snap.management.hash, []byte(key)) == nil {
+			return nil, errors.New("management secret must differ from every client API key")
+		}
+		snap.clientKeys = append(snap.clientKeys, []byte(key))
+	}
+	cfg.Host = "127.0.0.1"
+	cfg.TrustedProxies = nil
+	cfg.RemoteManagement.AllowRemote = false
+	cfg.RemoteManagement.DisableControlPanel = true
+	cfg.CommercialMode = true
+	cfg.RequestLog = false
+	cfg.WebsocketAuth = true
+	cfg.Pprof.Enable = false
+	cfg.Discovery.Enabled = false
+	cfg.Plugins.Enabled = false
+	if err = os.MkdirAll(cfg.AuthDir, 0700); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(cfg.AuthDir)
+	if err != nil {
+		return nil, err
+	}
+	if err = private(info, true); err != nil {
+		return nil, fmt.Errorf("auth directory %s: %w", cfg.AuthDir, err)
+	}
+	return snap, nil
+}
+
+func (s *snapshot) changed() bool {
+	if s.stale.Load() {
+		return true
+	}
+	raw, err := readPrivate(s.path)
+	if err != nil || sha256.Sum256(raw) != s.digest {
+		s.stale.Store(true)
+		return true
+	}
+	return false
+}
+
+func readPrivate(path string) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err = private(info, false); err != nil {
+		return nil, fmt.Errorf("config %s: %w", path, err)
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
+	if err == nil && len(raw) > maxConfigBytes {
+		err = fmt.Errorf("config %s: larger than %d bytes", path, maxConfigBytes)
+	}
+	return raw, err
+}
+
+func private(info os.FileInfo, dir bool) error {
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	switch {
+	case !ok || int(owner.Uid) != os.Getuid():
+		return errors.New("must be owned by the current user")
+	case dir && (!info.IsDir() || info.Mode().Perm() != 0700):
+		return errors.New("must be a real directory with mode 0700")
+	case !dir && (!info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0):
+		return errors.New("must be a regular file without group or other access")
+	}
+	return nil
+}
+
+type managementKey struct {
+	hash     []byte
+	accepted atomic.Pointer[[sha256.Size]byte]
+}
+
+func (m *managementKey) verify(key string) bool {
+	sum := sha256.Sum256([]byte(key))
+	if known := m.accepted.Load(); known != nil && subtle.ConstantTimeCompare(known[:], sum[:]) == 1 {
+		return true
+	}
+	if bcrypt.CompareHashAndPassword(m.hash, []byte(key)) != nil {
+		return false
+	}
+	m.accepted.Store(&sum)
+	return true
+}
