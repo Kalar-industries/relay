@@ -96,12 +96,35 @@ impl Relay {
             }
             Some(summary)
         });
-        let api = state.providers.iter().filter(|g| g.enabled()).count();
-        let recent_key = state.activity.samples.iter().rev().find(|s| {
-            state
-                .activity
-                .identity(&s.auth_index)
-                .is_some_and(|a| a.name.is_empty())
+        let api_summary = (!state.providers.is_empty()).then(|| {
+            let enabled = state.providers.iter().filter(|g| g.enabled()).count();
+            let recent_key = state.activity.samples.iter().rev().find(|s| {
+                state
+                    .activity
+                    .identity(&s.auth_index)
+                    .is_some_and(|a| a.name.is_empty())
+            });
+            section()
+                .child(row().child(bold("API providers", 15., INK)).child(label(
+                    format!("{enabled} enabled"),
+                    12.,
+                    MUTED,
+                )))
+                .when_some(recent_key, |d, s| {
+                    d.child(account_name("Last used", state.route_name(&s.auth_index)))
+                })
+        });
+        let mut rows = summaries.chain(api_summary);
+        let first = rows.next().unwrap_or_else(|| {
+            section().child(label(
+                if state.running {
+                    "Add a sign-in or API provider in Accounts."
+                } else {
+                    "OAuth accounts load while the proxy runs."
+                },
+                13.,
+                MUTED,
+            ))
         });
         stack()
             .flex_shrink_0()
@@ -112,40 +135,7 @@ impl Relay {
                     Tone::Bad,
                 ))
             })
-            .child(
-                panel()
-                    .children(summaries)
-                    .when(!state.providers.is_empty(), |d| {
-                        d.child(
-                            section()
-                                .child(row().child(bold("API providers", 15., INK)).child(label(
-                                    format!("{api} enabled"),
-                                    12.,
-                                    MUTED,
-                                )))
-                                .when_some(recent_key, |d, s| {
-                                    d.child(account_name(
-                                        "Last used",
-                                        state.route_name(&s.auth_index),
-                                    ))
-                                }),
-                        )
-                    })
-                    .when(
-                        state.accounts.is_empty() && state.providers.is_empty(),
-                        |d| {
-                            d.child(section().child(label(
-                                if state.running {
-                                    "Add a sign-in or API provider in Accounts."
-                                } else {
-                                    "OAuth accounts load while the proxy runs."
-                                },
-                                13.,
-                                MUTED,
-                            )))
-                        },
-                    ),
-            )
+            .child(panel().child(first.border_t_0()).children(rows))
     }
 
     fn quota_summary(&self, a: &Account, now: DateTime<Utc>) -> Div {
