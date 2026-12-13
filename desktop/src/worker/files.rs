@@ -3,8 +3,12 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use std::os::fd::AsRawFd;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use super::providers;
 
 const MAX_FILE: u64 = 1 << 20;
 
@@ -100,13 +104,10 @@ fn read_private(path: &Path) -> Result<Option<Vec<u8>>, String> {
 
 fn write_private(path: &Path, raw: &[u8], replace: bool) -> Result<(), String> {
     let target = if replace {
-        path.with_extension("tmp")
+        path.with_extension(format!("{}.tmp", random_hex()?))
     } else {
         path.to_path_buf()
     };
-    if replace {
-        let _ = fs::remove_file(&target);
-    }
     let mut file: File = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -114,13 +115,20 @@ fn write_private(path: &Path, raw: &[u8], replace: bool) -> Result<(), String> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&target)
         .map_err(|e| format!("{}: {e}", target.display()))?;
-    file.write_all(raw)
+    let result = file
+        .write_all(raw)
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("{}: {e}", target.display()))?;
-    if replace {
-        fs::rename(&target, path).map_err(|e| format!("{}: {e}", path.display()))?;
+        .and_then(|()| {
+            if replace {
+                fs::rename(&target, path)
+            } else {
+                Ok(())
+            }
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&target);
     }
-    Ok(())
+    result.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn random_hex() -> Result<String, String> {
@@ -169,16 +177,15 @@ fn parse_config(paths: &Paths, raw: &[u8]) -> Result<Secrets, String> {
         client_key: text("/access/api-keys/0").ok_or_else(invalid)?,
         management_key: text("/management/secret-key").ok_or_else(invalid)?,
     };
+    providers::check_sections(&doc)
+        .map_err(|reason| format!("{} is not valid: {reason}", paths.config().display()))?;
     if let Some(section) = doc.get_mut("oauth").and_then(Value::as_object_mut) {
         section.remove("model-alias");
         section.remove("excluded-models");
     }
-    if let Some(section) = doc.get("api-keys") {
-        if !importable_api_keys(section) {
-            return Err(invalid());
-        }
-        doc.as_object_mut().ok_or_else(invalid)?.remove("api-keys");
-    }
+    let root = doc.as_object_mut().ok_or_else(invalid)?;
+    root.remove(providers::API_KEYS);
+    root.remove(providers::PARKED);
     let mut expected = config_document(paths, &secrets);
     if doc["routing"].is_object() {
         expected["routing"] = doc["routing"].clone();
@@ -187,23 +194,6 @@ fn parse_config(paths: &Paths, raw: &[u8]) -> Result<Secrets, String> {
         return Err(invalid());
     }
     Ok(secrets)
-}
-
-fn importable_api_keys(section: &Value) -> bool {
-    section.as_object().is_some_and(|providers| {
-        !providers.is_empty()
-            && providers
-                .iter()
-                .all(|(provider, groups)| match provider.as_str() {
-                    "claude" => groups.is_array(),
-                    "openai-compatibility" => groups.as_array().is_some_and(|groups| {
-                        groups
-                            .iter()
-                            .all(|group| group.get("disabled") == Some(&Value::Bool(true)))
-                    }),
-                    _ => false,
-                })
-    })
 }
 
 pub fn prepare(paths: &Paths) -> Result<Secrets, String> {
@@ -222,14 +212,39 @@ pub fn prepare(paths: &Paths) -> Result<Secrets, String> {
     Ok(secrets)
 }
 
-pub fn validated_config(paths: &Paths) -> Result<Option<Value>, String> {
-    let Some(raw) = read_private(&paths.config())? else {
-        return Ok(None);
-    };
-    parse_config(paths, &raw)?;
-    serde_json::from_slice(&raw)
-        .map(Some)
-        .map_err(|_| "Invalid Relay configuration".into())
+pub fn read_raw(paths: &Paths) -> Result<Option<Vec<u8>>, String> {
+    read_private(&paths.config())
+}
+
+pub fn check(paths: &Paths, raw: &[u8]) -> Result<(), String> {
+    parse_config(paths, raw).map(drop)
+}
+
+pub struct WriteLock {
+    _auth: File,
+}
+
+pub fn lock_for_write(paths: &Paths) -> Result<WriteLock, String> {
+    private_dir(&paths.data)?;
+    private_dir(&paths.auth())?;
+    let auth = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(paths.auth())
+        .map_err(|e| format!("{}: {e}", paths.auth().display()))?;
+    if unsafe { libc::flock(auth.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(
+            "Another Relay proxy is using these accounts. Stop it before saving changes.".into(),
+        );
+    }
+    Ok(WriteLock { _auth: auth })
+}
+
+pub fn replace_config(_lock: &WriteLock, paths: &Paths, raw: &[u8]) -> Result<(), String> {
+    write_private(&paths.config(), raw, true)?;
+    File::open(&paths.data)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("{}: {e}", paths.data.display()))
 }
 
 pub fn load_automatic(paths: &Paths) -> bool {
@@ -314,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn api_keys_accept_only_claude_and_disabled_openai_compatibility() {
+    fn api_keys_accept_claude_parked_and_validated_openai_compatibility() {
         let paths = temp_paths("api-keys");
         let keys = Secrets {
             client_key: "client".into(),
@@ -348,6 +363,42 @@ mod tests {
         assert!(!parses(
             json!({"openai-compatibility":[disabled, {"disabled":false}]})
         ));
+        let valid =
+            json!({"name":"gw","base-url":"https://gw.example.com/v1","keys":[{"api-key":"sk-x"}]});
+        assert!(parses(json!({"openai-compatibility":[valid]})));
+        assert!(parses(json!({"claude":[{"keys":[]}]})));
+        let parked = |section: Value| {
+            let mut doc = config_document(&paths, &keys);
+            doc[providers::PARKED] = section;
+            parse_config(&paths, doc.to_string().as_bytes()).is_ok()
+        };
+        assert!(parked(json!({"claude":[{"keys":[{"api-key":"sk-x"}]}]})));
+        assert!(!parked(json!({"codex":[]})));
+        assert!(!parses(json!({"claude":[{"disabled":true}]})));
+    }
+
+    #[test]
+    fn write_lock_excludes_a_running_launcher_and_writes_privately() {
+        let paths = temp_paths("lock");
+        fs::create_dir_all(paths.data.parent().unwrap()).unwrap();
+        prepare(&paths).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(paths.auth())
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(lock_for_write(&paths).is_err());
+        drop(held);
+        let lock = lock_for_write(&paths).unwrap();
+        let raw = fs::read(paths.config()).unwrap();
+        replace_config(&lock, &paths, &raw).unwrap();
+        assert_eq!(mode(&paths.config()), 0o600);
+        assert!(!paths.config().with_extension("tmp").exists());
+        fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
     }
 
     #[test]

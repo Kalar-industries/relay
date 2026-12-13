@@ -261,10 +261,10 @@ pub enum Plan<'a> {
     },
 }
 
-pub fn plan<'a>(
+pub fn plan<'a, E: std::fmt::Display>(
     provider: Provider,
     files: &'a [AuthFile],
-    usage: &HashMap<String, Result<Window, String>>,
+    usage: &HashMap<String, Result<Window, E>>,
 ) -> Plan<'a> {
     let pool: Vec<&AuthFile> = files
         .iter()
@@ -313,6 +313,9 @@ mod tests {
             disabled: false,
             auth_index: Some(format!("idx-{name}")),
             account_id: None,
+            status: super::super::api::AuthStatus::Active,
+            unavailable: false,
+            next_retry: None,
         }
     }
 
@@ -441,7 +444,7 @@ mod tests {
             matches!(plan(Provider::Claude, &files, &usage), Plan::Incomplete(reason) if reason.contains("HTTP 500"))
         );
         assert!(matches!(plan(Provider::Codex, &files, &usage), Plan::Skip));
-        let usage = HashMap::from([
+        let usage: HashMap<String, Result<Window, String>> = HashMap::from([
             ("a".to_string(), Ok(window(1, false))),
             ("b".to_string(), Ok(window(2, false))),
         ]);

@@ -1,6 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -38,13 +39,39 @@ pub struct AuthFile {
     pub disabled: bool,
     pub auth_index: Option<String>,
     pub account_id: Option<String>,
+    pub status: AuthStatus,
+    pub unavailable: bool,
+    pub next_retry: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthStatus {
+    Active,
+    Error,
+    Disabled,
+    Pending,
+    Refreshing,
+    Other,
+}
+
+impl AuthStatus {
+    fn parse(text: Option<&str>) -> AuthStatus {
+        match text {
+            Some("active") => AuthStatus::Active,
+            Some("error") => AuthStatus::Error,
+            Some("disabled") => AuthStatus::Disabled,
+            Some("pending") => AuthStatus::Pending,
+            Some("refreshing") => AuthStatus::Refreshing,
+            _ => AuthStatus::Other,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
 pub enum LoginStatus {
     Wait,
     Ok,
-    Failed(String),
+    Failed,
 }
 
 #[derive(Clone)]
@@ -225,15 +252,7 @@ impl Api {
         Ok(match reply.get("status").and_then(Value::as_str) {
             Some("ok") => LoginStatus::Ok,
             Some("wait") => LoginStatus::Wait,
-            _ => LoginStatus::Failed(
-                reply
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("sign-in failed")
-                    .chars()
-                    .take(200)
-                    .collect(),
-            ),
+            _ => LoginStatus::Failed,
         })
     }
 }
@@ -322,6 +341,14 @@ pub fn parse_auth_files(reply: &Value) -> Result<Vec<AuthFile>, ApiError> {
                 account_id: file
                     .get("id_token")
                     .and_then(|token| text(token, "chatgpt_account_id")),
+                status: AuthStatus::parse(file.get("status").and_then(Value::as_str)),
+                unavailable: file
+                    .get("unavailable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                next_retry: text(file, "next_retry_after")
+                    .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+                    .map(|at| at.with_timezone(&Utc)),
                 name,
             })
         })
@@ -338,7 +365,9 @@ mod tests {
     fn auth_files_use_listed_fields_only() {
         let reply = json!({"files": [
             {"name": "b.json", "provider": "codex", "priority": 4, "auth_index": "9",
-             "id_token": {"chatgpt_account_id": "acct-1"}, "email": "b@example.com", "path": "/secret"},
+             "id_token": {"chatgpt_account_id": "acct-1"}, "email": "b@example.com", "path": "/secret",
+             "status": "error", "status_message": "upstream said no", "unavailable": true,
+             "next_retry_after": "2026-12-13T12:00:00Z"},
             {"name": "a.json", "provider": "claude", "label": "Work", "disabled": true},
             {"provider": "claude"}
         ]});
@@ -352,6 +381,14 @@ mod tests {
         assert_eq!(files[1].account_id.as_deref(), Some("acct-1"));
         assert_eq!(files[1].auth_index.as_deref(), Some("9"));
         assert_eq!(files[1].priority, 4);
+        assert_eq!(files[1].status, AuthStatus::Error);
+        assert!(files[1].unavailable);
+        assert_eq!(
+            files[1].next_retry.map(|t| t.to_rfc3339()),
+            Some("2026-12-13T12:00:00+00:00".into())
+        );
+        assert_eq!(files[0].status, AuthStatus::Other);
+        assert!(!format!("{files:?}").contains("upstream said no"));
         assert_eq!(parse_auth_files(&json!({})), Err(ApiError::BadJson));
     }
 

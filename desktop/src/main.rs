@@ -1,18 +1,40 @@
+mod accounts;
+mod editor;
+mod field;
+mod models;
+mod ui;
 mod worker;
+
+use std::collections::HashSet;
+use std::process::Stdio;
+use std::sync::mpsc::Sender;
+use std::time::Duration;
+
 use gpui::{prelude::*, *};
-use std::{sync::mpsc::Sender, time::Duration};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, menu::MenuEvent};
-use worker::{Command, Snapshot};
+
+use editor::{Confirm, Editor};
+use field::{FieldId, TextField};
+use models::ModelsDraft;
+use ui::{
+    INK, LINE, MUTED, RED, Tone, VIOLET, WHITE, bold, button, glyph, label, notice, row, stack,
+};
+use worker::{Command, Edit, Mode, Snapshot};
 
 actions!(
     relay,
-    [Quit, Hide, ToggleProxy, Refresh, Overview, Accounts, Models]
+    [
+        Quit,
+        Hide,
+        ToggleProxy,
+        Refresh,
+        Overview,
+        Accounts,
+        Models,
+        FocusNext,
+        FocusPrev
+    ]
 );
-const INK: u32 = 0x202034;
-const MUTED: u32 = 0x69697e;
-const LINE: u32 = 0xe6e6ef;
-const VIOLET: u32 = 0x6246db;
-const WHITE: u32 = 0xffffff;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -20,6 +42,7 @@ enum Page {
     Accounts,
     Models,
 }
+
 impl Page {
     fn title(self) -> &'static str {
         match self {
@@ -29,58 +52,29 @@ impl Page {
         }
     }
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    All,
+    Issues,
+}
+
 struct Relay {
     state: Snapshot,
     send: Sender<Command>,
     page: Page,
     focus: FocusHandle,
-    query: String,
+    search: TextField,
     notice: Option<String>,
+    filter: Filter,
+    expanded: HashSet<String>,
+    editor: Option<Editor>,
+    confirm: Option<Confirm>,
+    models: ModelsDraft,
+    next_request: u64,
     _tray: Option<TrayIcon>,
 }
-fn row() -> Div {
-    div().flex().items_center().gap(px(10.))
-}
-fn stack() -> Div {
-    div().flex().flex_col()
-}
-fn label(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
-    div()
-        .text_size(px(size))
-        .text_color(rgb(color))
-        .child(text.into())
-}
-fn bold(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
-    label(text, size, color).font_weight(FontWeight::SEMIBOLD)
-}
-fn panel() -> Div {
-    stack()
-        .flex_shrink_0()
-        .rounded(px(15.))
-        .border_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(WHITE))
-        .overflow_hidden()
-}
-fn glyph(name: &str, color: u32) -> Svg {
-    let path = match name {
-        "Overview" => "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
-        "Accounts" => {
-            "M15 21v-2a6 5 0 0 0-12 0v2M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 5q6 3 0 6M18 15q4 1 3 6"
-        }
-        "Models" => "M12 2 2 7l10 5 10-5zM2 12l10 5 10-5M2 17l10 5 10-5",
-        "Refresh" => "M20 10a8 8 0 1 0-1 6M20 4v6h-6",
-        "copy" => "M9 9h12v12H9zM5 15H3V3h12v2",
-        "Start proxy" => "M6 4v16l13-8z",
-        "Stop proxy" => "M5 5h14v14H5z",
-        "priority" => "M6 20V4m-4 4 4-4 4 4M18 4v16m-4-4 4 4 4-4",
-        "Claude" => "M12 2v20M2 12h20M5 5l14 14M5 19 19 5M8 3l8 18M3 8l18 8M16 3 8 21M3 16 21 8",
-        "Codex" => "M3 6l7 6-7 6M13 18h8",
-        "search" => "M16 16l5 5M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0",
-        _ => "M3 12h4l3-8 4 16 3-8h4",
-    };
-    svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes()).size(px(17.)).text_color(rgb(color))
-}
+
 fn brand() -> Div {
     row()
         .gap(px(3.))
@@ -90,6 +84,7 @@ fn brand() -> Div {
         .bg(rgb(VIOLET))
         .children([11., 21., 15.].map(|h| div().w(px(4.)).h(px(h)).rounded_full().bg(rgb(WHITE))))
 }
+
 fn wave() -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -130,51 +125,15 @@ fn wave() -> impl IntoElement {
     .w(relative(0.52))
     .h_full()
 }
-fn button(
-    id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
-    icon: &str,
-    enabled: bool,
-    action: impl Fn(&mut Relay, &mut Context<Relay>) + 'static,
-    cx: &Context<Relay>,
-) -> Stateful<Div> {
-    let text = title.into();
-    row()
-        .id(id)
-        .gap(px(7.))
-        .justify_center()
-        .h(px(35.))
-        .min_w(px(34.))
-        .px(px(11.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(WHITE))
-        .when(!icon.is_empty(), |d| {
-            d.child(glyph(
-                icon,
-                match icon {
-                    "Claude" => 0xd56639,
-                    "Codex" => VIOLET,
-                    _ => INK,
-                },
-            ))
-        })
-        .when(!text.is_empty(), |d| d.child(bold(text, 13., INK)))
-        .when(!enabled, |d| d.opacity(0.5))
-        .when(enabled, |d| {
-            d.cursor_pointer()
-                .hover(|d| d.bg(rgb(0xf1efff)))
-                .on_click(cx.listener(move |v, _, _, cx| action(v, cx)))
-        })
-}
+
 impl Relay {
-    fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+    fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         self.notice = None;
-        cx.notify();
+        self.close_forms(window, cx);
     }
-    fn toggle_proxy(&mut self, cx: &mut Context<Self>) {
+
+    fn toggle_proxy(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if !self.state.busy {
             self.send(
                 if self.state.running {
@@ -186,9 +145,10 @@ impl Relay {
             );
         }
     }
-    fn send(&mut self, c: Command, cx: &mut Context<Self>) {
+
+    fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         self.notice = None;
-        if self.send.send(c).is_ok() {
+        if self.send.send(command).is_ok() {
             self.state.busy = true;
         } else {
             self.state.error = true;
@@ -196,6 +156,94 @@ impl Relay {
         }
         cx.notify();
     }
+
+    fn send_edit(&mut self, edit: Edit, revision: u64, cx: &mut Context<Self>) -> u64 {
+        self.next_request += 1;
+        let request = self.next_request;
+        self.send(
+            Command::Edit {
+                request,
+                revision,
+                edit,
+            },
+            cx,
+        );
+        request
+    }
+
+    fn can_edit(&self) -> bool {
+        !self.state.running && !self.state.busy
+    }
+
+    fn copy(&mut self, value: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(value.into()));
+        self.notice = Some(format!("Copied {value}"));
+        cx.notify();
+    }
+
+    fn open_demo(&mut self, cx: &mut Context<Self>) {
+        let launched = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe)
+                .arg("--demo")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+        self.notice = Some(match launched {
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+                "Opened Relay Demo in its own window. It uses sample data only.".into()
+            }
+            Err(e) => format!("Cannot open the demo: {e}"),
+        });
+        cx.notify();
+    }
+
+    fn receive(&mut self, state: Snapshot) {
+        self.state = state;
+        self.notice = None;
+        self.settle_edits();
+        self.models.sync(&self.state);
+    }
+
+    fn field_mut(&mut self, id: FieldId) -> Option<&mut TextField> {
+        match id {
+            FieldId::Search => Some(&mut self.search),
+            FieldId::Name => self.editor.as_mut().map(|e| &mut e.name),
+            FieldId::Url => self.editor.as_mut().map(|e| &mut e.url),
+            FieldId::Key(index) => self
+                .editor
+                .as_mut()
+                .and_then(|e| e.keys.get_mut(index))
+                .map(|k| &mut k.secret),
+            FieldId::Confirm => self.confirm.as_mut().map(|c| &mut c.typed),
+            FieldId::Model => Some(&mut self.models.name),
+            FieldId::Alias => Some(&mut self.models.alias),
+            FieldId::Exclude => Some(&mut self.models.exclude),
+        }
+    }
+
+    fn submit(&mut self, id: FieldId, window: &mut Window, cx: &mut Context<Self>) {
+        match id {
+            FieldId::Search => {}
+            FieldId::Name | FieldId::Url | FieldId::Key(_) => self.save_editor(cx),
+            FieldId::Confirm => self.confirm_delete(cx),
+            FieldId::Model | FieldId::Alias => self.add_alias(window, cx),
+            FieldId::Exclude => self.add_excluded(window, cx),
+        }
+    }
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.is_some() || self.confirm.is_some() {
+            self.close_forms(window, cx);
+        } else if self.page == Page::Models {
+            self.search.clear();
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn sidebar(&self, cx: &Context<Self>) -> Div {
         stack()
             .w(px(205.))
@@ -206,7 +254,7 @@ impl Relay {
             .border_color(rgb(LINE))
             .px(px(14.))
             .pt(px(56.))
-            .pb(px(22.))
+            .pb(px(18.))
             .gap(px(5.))
             .child(
                 row()
@@ -224,19 +272,41 @@ impl Relay {
                     .h(px(41.))
                     .rounded(px(9.))
                     .cursor_pointer()
+                    .tab_index(0)
+                    .border_1()
+                    .border_color(rgba(0))
+                    .focus(|d| d.border_color(rgb(VIOLET)))
                     .when(active, |d| d.bg(rgb(0xeae6ff)))
                     .when(!active, |d| d.hover(|d| d.bg(rgb(0xededf5))))
                     .child(glyph(p.title(), color))
                     .child(bold(p.title(), 14., color))
-                    .on_click(cx.listener(move |v, _, _, cx| v.navigate(p, cx)))
+                    .on_click(cx.listener(move |v, _, window, cx| v.navigate(p, window, cx)))
             }))
             .child(div().flex_1())
+            .when(!self.state.demo, |d| {
+                d.child(
+                    button(
+                        "open-demo",
+                        "Open demo",
+                        "open",
+                        true,
+                        |v, _, cx| v.open_demo(cx),
+                        cx,
+                    )
+                    .mb(px(10.)),
+                )
+            })
             .child(row().px(px(10.)).child(glyph("status", MUTED)).child(label(
-                "Local only",
+                if self.state.demo {
+                    "Demo data only"
+                } else {
+                    "Local only"
+                },
                 13.,
                 MUTED,
             )))
     }
+
     fn hero(&self, cx: &Context<Self>) -> Div {
         let on = self.state.running;
         let port = if self.state.port == 0 {
@@ -274,10 +344,12 @@ impl Relay {
             .child(
                 row()
                     .id("endpoint")
-                    .cursor_pointer()
                     .child(label(endpoint.clone(), 14., 0xeeeaff).font_family("Menlo"))
-                    .child(glyph("copy", WHITE))
-                    .on_click(cx.listener(move |v, _, _, cx| v.copy(&endpoint, cx))),
+                    .when(!self.state.demo, |row| {
+                        row.cursor_pointer()
+                            .child(glyph("copy", WHITE))
+                            .on_click(cx.listener(move |v, _, _, cx| v.copy(&endpoint, cx)))
+                    }),
             )
             .child(
                 row()
@@ -294,335 +366,36 @@ impl Relay {
                         "key",
                         "Copy client key",
                         "copy",
-                        on && !self.state.busy,
-                        |v, cx| v.send(Command::CopyClientKey, cx),
+                        on && !self.state.busy && !self.state.demo,
+                        |v, _, cx| v.send(Command::CopyClientKey, cx),
                         cx,
                     )),
             )
     }
-    fn copy(&mut self, value: &str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(value.into()));
-        self.notice = Some(format!("Copied {value}"));
-        cx.notify();
-    }
-    fn priority(&self, cx: &Context<Self>) -> Div {
-        let auto = self.state.automatic;
-        let enabled = self.state.running && !self.state.busy;
-        row()
-            .p(px(19.))
-            .flex_shrink_0()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .child(
-                row()
-                    .justify_center()
-                    .size(px(36.))
-                    .bg(rgb(0xf1eeff))
-                    .rounded(px(10.))
-                    .child(glyph("priority", VIOLET)),
-            )
-            .child(
-                stack()
-                    .flex_1()
-                    .gap(px(4.))
-                    .child(bold("Automatic priority", 15., INK))
-                    .child(label(
-                        if auto {
-                            "Use available accounts with the earliest weekly reset first."
-                        } else {
-                            "Enable to rank accounts by weekly reset. Higher priorities go first."
-                        },
-                        13.,
-                        MUTED,
-                    )),
-            )
-            .child(
-                row()
-                    .id("auto")
-                    .w(px(42.))
-                    .h(px(24.))
-                    .px(px(3.))
-                    .rounded_full()
-                    .bg(rgb(if auto { VIOLET } else { 0xbabac9 }))
-                    .when(auto, |d| d.justify_end())
-                    .child(div().size(px(18.)).bg(rgb(WHITE)).rounded_full())
-                    .when(!enabled, |d| d.opacity(0.5))
-                    .when(enabled, |d| {
-                        d.cursor_pointer().on_click(
-                            cx.listener(move |v, _, _, cx| v.send(Command::Automatic(!auto), cx)),
-                        )
-                    }),
-            )
-    }
-    fn api_keys(&self, cx: &Context<Self>) -> Div {
-        let keys = &self.state.api_keys;
-        let empty = self
-            .state
-            .api_keys_error
-            .clone()
-            .unwrap_or_else(|| "No provider API keys in the Relay configuration.".into());
-        panel()
-            .child(
-                row()
-                    .p(px(18.))
-                    .child(bold("API accounts", 16., INK))
-                    .child(label(keys.len().to_string(), 14., MUTED)),
-            )
-            .when(keys.is_empty(), |d| {
-                d.child(
-                    label(
-                        empty,
-                        14.,
-                        if self.state.api_keys_error.is_some() {
-                            0xb33340
-                        } else {
-                            MUTED
-                        },
-                    )
-                    .px(px(18.))
-                    .py(px(15.))
-                    .border_t_1()
-                    .border_color(rgb(LINE)),
-                )
-            })
-            .children(keys.iter().enumerate().map(|(i, key)| {
-                let id = key.id.clone();
-                let provider = if key.disabled {
-                    format!("{} · Disabled", key.provider)
-                } else {
-                    key.provider.to_string()
-                };
-                row()
-                    .px(px(18.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        stack()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(5.))
-                            .child(bold(key.name.clone(), 14., INK).truncate())
-                            .child(label(provider, 12., MUTED)),
-                    )
-                    .child(label(key.masked.clone(), 13., MUTED).font_family("Menlo"))
-                    .child(button(
-                        ("api-key", i),
-                        "Copy key",
-                        "copy",
-                        !self.state.busy,
-                        move |v, cx| v.send(Command::CopyApiKey(id.clone()), cx),
-                        cx,
-                    ))
-            }))
-    }
-    fn accounts(&self, cx: &Context<Self>) -> Div {
-        let enabled = self.state.running && !self.state.busy;
-        let manual = enabled && !self.state.automatic;
-        let mut list = panel().child(
-            row()
-                .p(px(18.))
-                .child(bold("Linked accounts", 16., INK))
-                .child(label(self.state.accounts.len().to_string(), 14., MUTED))
-                .child(div().flex_1())
-                .children(["Claude", "Codex"].map(|provider| {
-                    button(
-                        provider,
-                        format!("Add {provider}"),
-                        provider,
-                        enabled,
-                        move |v, cx| v.send(Command::Login(provider.to_lowercase()), cx),
-                        cx,
-                    )
-                })),
-        );
-        if self.state.accounts.is_empty() {
-            let hint = if !self.state.running {
-                "Start the proxy to load accounts and sign in."
-            } else {
-                "Add a Claude or Codex account to get started."
-            };
-            list = list.child(
-                stack()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .py(px(29.))
-                    .items_center()
-                    .gap(px(8.))
-                    .child(glyph("Accounts", MUTED))
-                    .child(label(hint, 14., MUTED)),
-            );
+
+    fn body(&self, window: &Window, cx: &Context<Self>) -> Vec<AnyElement> {
+        if self.editor.is_some() {
+            return vec![self.editor_view(window, cx).into_any_element()];
         }
-        for (i, a) in self.state.accounts.iter().enumerate() {
-            let priority = a.priority;
-            let provider = if a.disabled {
-                format!("{} · Disabled", a.provider)
-            } else {
-                a.provider.clone()
-            };
-            let usage = a
-                .used
-                .map(|n| format!("{n:.0}% used"))
-                .unwrap_or_else(|| "Usage unavailable".into());
-            list = list.child(
-                row()
-                    .px(px(18.))
-                    .py(px(15.))
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        stack()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(5.))
-                            .child(
-                                bold(
-                                    if a.label.is_empty() {
-                                        a.name.clone()
-                                    } else {
-                                        a.label.clone()
-                                    },
-                                    14.,
-                                    INK,
-                                )
-                                .truncate(),
-                            )
-                            .child(label(provider, 12., MUTED)),
-                    )
-                    .child(
-                        stack()
-                            .w(px(160.))
-                            .gap(px(5.))
-                            .child(row().child(label(usage, 13., INK)).when_some(
-                                a.used,
-                                |d, percent| {
-                                    d.child(
-                                        div()
-                                            .w(px(59.))
-                                            .h(px(5.))
-                                            .rounded_full()
-                                            .bg(rgb(LINE))
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .rounded_full()
-                                                    .bg(rgb(if percent >= 100. {
-                                                        0xc84b56
-                                                    } else {
-                                                        VIOLET
-                                                    }))
-                                                    .w(relative(
-                                                        (percent / 100.).clamp(0., 1.) as f32
-                                                    )),
-                                            ),
-                                    )
-                                },
-                            ))
-                            .child(
-                                label(
-                                    a.reset
-                                        .clone()
-                                        .map(|s| format!("Resets {s}"))
-                                        .unwrap_or_default(),
-                                    12.,
-                                    MUTED,
-                                )
-                                .truncate(),
-                            ),
-                    )
-                    .child(
-                        stack()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(label("Priority", 12., MUTED))
-                            .child(row().children([-1, 0, 1].map(|delta| {
-                                if delta == 0 {
-                                    return bold(priority.to_string(), 14., INK).into_any_element();
-                                }
-                                let name = a.name.clone();
-                                button(
-                                    (if delta < 0 { "down" } else { "up" }, i),
-                                    if delta < 0 { "−" } else { "+" },
-                                    "",
-                                    manual && !a.disabled && priority.checked_add(delta).is_some(),
-                                    move |v, cx| {
-                                        v.send(
-                                            Command::SetPriority(
-                                                name.clone(),
-                                                priority.saturating_add(delta),
-                                            ),
-                                            cx,
-                                        )
-                                    },
-                                    cx,
-                                )
-                                .into_any_element()
-                            }))),
-                    ),
-            );
+        if self.confirm.is_some() {
+            return vec![self.confirm_view(window, cx).into_any_element()];
         }
-        list
-    }
-    fn models(&self, cx: &Context<Self>) -> Div {
-        let search = self.query.to_lowercase();
-        let ids = self
-            .state
-            .models
-            .iter()
-            .filter(|id| id.to_lowercase().contains(&search))
-            .collect::<Vec<_>>();
-        let empty = if !self.state.running {
-            "Start the proxy to load models."
-        } else if self.state.models.is_empty() {
-            "Link an account to load available models."
-        } else {
-            "No matching models."
-        };
-        panel()
-            .child(
-                row()
-                    .p(px(18.))
-                    .child(glyph("search", MUTED))
-                    .child(
-                        label(
-                            if search.is_empty() {
-                                "Type to filter models".into()
-                            } else {
-                                self.query.clone()
-                            },
-                            14.,
-                            if search.is_empty() { MUTED } else { INK },
-                        )
-                        .flex_1()
-                        .truncate(),
-                    )
-                    .child(label(format!("{} models", ids.len()), 13., MUTED)),
-            )
-            .when(ids.is_empty(), |d| {
-                d.child(label(empty, 14., MUTED).p(px(18.)))
-            })
-            .children(ids.into_iter().enumerate().map(|(i, id)| {
-                let value = id.clone();
-                row()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .px(px(18.))
-                    .py(px(10.))
-                    .child(label(id.clone(), 14., INK).flex_1().truncate())
-                    .child(button(
-                        ("copy", i),
-                        "Copy",
-                        "copy",
-                        true,
-                        move |v, cx| v.copy(&value, cx),
-                        cx,
-                    ))
-            }))
+        match self.page {
+            Page::Overview => vec![
+                self.hero(cx).into_any_element(),
+                self.summary_view(cx).into_any_element(),
+            ],
+            Page::Accounts => vec![
+                self.priority_card(cx).into_any_element(),
+                self.accounts_view(cx).into_any_element(),
+            ],
+            Page::Models => self.models_view(window, cx),
+        }
     }
 }
+
 impl Render for Relay {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let message = self.notice.as_ref().unwrap_or(&self.state.message);
         let show_message = !message.is_empty()
             && (self.state.error
@@ -634,36 +407,40 @@ impl Render for Relay {
             .bg(rgb(WHITE))
             .text_color(rgb(INK))
             .track_focus(&self.focus)
-            .on_action(cx.listener(|v, _: &ToggleProxy, _, cx| v.toggle_proxy(cx)))
+            .on_action(cx.listener(|v, _: &ToggleProxy, window, cx| v.toggle_proxy(window, cx)))
             .on_action(cx.listener(|v, _: &Refresh, _, cx| {
                 if v.state.running && !v.state.busy {
                     v.send(Command::Refresh, cx)
                 }
             }))
-            .on_action(cx.listener(|v, _: &Overview, _, cx| v.navigate(Page::Overview, cx)))
-            .on_action(cx.listener(|v, _: &Accounts, _, cx| v.navigate(Page::Accounts, cx)))
-            .on_action(cx.listener(|v, _: &Models, _, cx| v.navigate(Page::Models, cx)))
-            .on_key_down(cx.listener(|v, event: &KeyDownEvent, _, cx| {
-                if v.page != Page::Models {
-                    return;
-                }
+            .on_action(cx.listener(|v, _: &Overview, window, cx| {
+                v.navigate(Page::Overview, window, cx)
+            }))
+            .on_action(cx.listener(|v, _: &Accounts, window, cx| {
+                v.navigate(Page::Accounts, window, cx)
+            }))
+            .on_action(cx.listener(|v, _: &Models, window, cx| {
+                v.navigate(Page::Models, window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &FocusPrev, window, cx| window.focus_prev(cx)))
+            .on_key_down(cx.listener(|v, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
-                match key.key.as_str() {
-                    "escape" => v.query.clear(),
-                    "backspace" => {
-                        v.query.pop();
-                    }
-                    _ => {
-                        if let Some(c) = &key.key_char
-                            && !key.modifiers.platform
-                            && !key.modifiers.control
-                            && v.query.len() < 128
-                        {
-                            v.query.push_str(c)
-                        }
-                    }
+                if key.key == "escape" {
+                    return v.escape(window, cx);
                 }
-                cx.notify()
+                let typing = !key.modifiers.platform && !key.modifiers.control;
+                if v.page == Page::Models
+                    && v.editor.is_none()
+                    && typing
+                    && key.key != "enter"
+                    && key.key != "space"
+                    && let Some(typed) = &key.key_char
+                {
+                    v.search.insert(typed);
+                    v.search.focus.focus(window, cx);
+                    cx.notify();
+                }
             }))
             .child(self.sidebar(cx))
             .child(
@@ -675,7 +452,7 @@ impl Render for Relay {
                     .child(
                         row()
                             .px(px(32.))
-                            .pb(px(21.))
+                            .pb(px(17.))
                             .child(bold(self.page.title(), 27., INK))
                             .child(div().flex_1())
                             .child(button(
@@ -687,23 +464,33 @@ impl Render for Relay {
                                 },
                                 "Refresh",
                                 self.state.running && !self.state.busy,
-                                |v, cx| v.send(Command::Refresh, cx),
+                                |v, _, cx| v.send(Command::Refresh, cx),
                                 cx,
                             )),
                     )
+                    .when(self.state.demo, |d| {
+                        d.child(
+                            notice(
+                                "Demo mode. The proxy and accounts are simulated. Changes disappear when you close this window.",
+                                Tone::Brand,
+                            )
+                            .mx(px(32.))
+                            .mb(px(12.)),
+                        )
+                    })
                     .when(show_message, |d| {
                         d.child(
                             label(
                                 message.clone(),
                                 13.,
                                 if self.state.error && self.notice.is_none() {
-                                    0xb33340
+                                    RED
                                 } else {
                                     MUTED
                                 },
                             )
                             .px(px(32.))
-                            .pb(px(14.)),
+                            .pb(px(12.)),
                         )
                     })
                     .child(
@@ -714,17 +501,13 @@ impl Render for Relay {
                             .min_h_0()
                             .px(px(32.))
                             .pb(px(32.))
-                            .gap(px(19.))
-                            .when(self.page == Page::Overview, |d| d.child(self.hero(cx)))
-                            .when(self.page == Page::Accounts, |d| d.child(self.api_keys(cx)))
-                            .when(self.page != Page::Models, |d| {
-                                d.child(self.priority(cx)).child(self.accounts(cx))
-                            })
-                            .when(self.page == Page::Models, |d| d.child(self.models(cx))),
+                            .gap(px(17.))
+                            .children(self.body(window, cx)),
                     ),
             )
     }
 }
+
 fn tray() -> Option<TrayIcon> {
     use tray_icon::menu::{Menu, MenuItem};
     let menu = Menu::new();
@@ -746,10 +529,13 @@ fn tray() -> Option<TrayIcon> {
         .build()
         .ok()
 }
+
 fn main() {
+    let mode = Mode::from_args(std::env::args_os());
+    let demo = mode == Mode::Demo;
     let app = gpui_platform::application();
     app.on_reopen(|cx| cx.activate(true));
-    app.run(|cx| {
+    app.run(move |cx| {
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-1", Overview, None),
@@ -758,13 +544,16 @@ fn main() {
             KeyBinding::new("cmd-r", Refresh, None),
             KeyBinding::new("cmd-shift-p", ToggleProxy, None),
             KeyBinding::new("cmd-w", Hide, None),
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrev, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(move |_: &Hide, cx| if demo { cx.quit() } else { cx.hide() });
+        let name = if demo { "Relay Demo" } else { "Relay" };
         cx.set_menus([
-            Menu::new("Relay").items([
-                MenuItem::action("Hide Relay", Hide),
-                MenuItem::action("Quit Relay", Quit),
+            Menu::new(name).items([
+                MenuItem::action(format!("Hide {name}"), Hide),
+                MenuItem::action(format!("Quit {name}"), Quit),
             ]),
             Menu::new("View").items([
                 MenuItem::action("Overview", Overview),
@@ -774,10 +563,7 @@ fn main() {
             ]),
             Menu::new("Proxy").items([MenuItem::action("Start or Stop Proxy", ToggleProxy)]),
         ]);
-        let (send, rx, join) = worker::spawn();
-        if std::env::args_os().any(|a| a == "--start-proxy") {
-            let _ = send.send(Command::Start);
-        }
+        let (send, rx, join) = worker::launch(&mode);
         let shutdown = send.clone();
         let mut handle = Some(join);
         cx.on_app_quit(move |_| {
@@ -794,15 +580,19 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(835.), px(530.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Relay".into()),
+                    title: Some(name.into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(21.), px(18.))),
                 }),
                 ..Default::default()
             },
             move |window, cx| {
-                window.on_window_should_close(cx, |_, cx| {
-                    cx.hide();
+                window.on_window_should_close(cx, move |_, cx| {
+                    if demo {
+                        cx.quit();
+                    } else {
+                        cx.hide();
+                    }
                     false
                 });
                 cx.new(|cx| {
@@ -816,8 +606,7 @@ fn main() {
                             if this
                                 .update(cx, |v: &mut Relay, cx| {
                                     while let Ok(s) = rx.try_recv() {
-                                        v.state = s;
-                                        v.notice = None;
+                                        v.receive(s);
                                         cx.notify();
                                     }
                                     while let Ok(event) = MenuEvent::receiver().try_recv() {
@@ -840,9 +629,15 @@ fn main() {
                         send,
                         page: Page::Overview,
                         focus,
-                        query: String::new(),
+                        search: TextField::new(cx, "Type to filter models", 128),
                         notice: None,
-                        _tray: tray(),
+                        filter: Filter::All,
+                        expanded: HashSet::new(),
+                        editor: None,
+                        confirm: None,
+                        models: ModelsDraft::new(cx),
+                        next_request: 0,
+                        _tray: if demo { None } else { tray() },
                     }
                 })
             },

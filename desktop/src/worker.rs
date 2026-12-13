@@ -1,18 +1,23 @@
 mod api;
 mod child;
+mod demo;
+mod edit;
 mod files;
-mod keys;
+mod health;
 mod login;
 mod priority;
+mod providers;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle as TaskHandle;
 use tokio::time::{MissedTickBehavior, interval_at, timeout};
@@ -20,10 +25,21 @@ use tokio::time::{MissedTickBehavior, interval_at, timeout};
 use api::{Api, ApiError, AuthFile};
 use child::Launcher;
 use files::Paths;
-use keys::{Registry, Rejected};
-use priority::{ApplyError, Plan, PriorityWriter, Provider, Window};
+use health::ProbeError;
+#[cfg(test)]
+use health::Unknown;
+use priority::{ApplyError, Plan, PriorityWriter, Window};
+use providers::{Catalog, Rejected};
+
+pub use health::{Availability, Check, Health, short_time};
+pub use priority::Provider;
+pub use providers::{
+    Alias, Edit, Endpoint, GroupDraft, KeyDraft, Kind, OAuthModels, ProviderGroup, Secret,
+};
 
 pub const PORT: u16 = 18327;
+pub const STOP_TO_SAVE: &str = "Stop the proxy to save changes. Relay never stops it for you.";
+const STALE: &str = "Settings changed on disk. The list is updated; review and save again.";
 const PBCOPY: &str = "/usr/bin/pbcopy";
 const CYCLE: Duration = Duration::from_secs(15 * 60);
 
@@ -32,54 +48,107 @@ pub enum Command {
     Start,
     Stop,
     Refresh,
-    Login(String),
+    Login(Provider),
     SetPriority(String, i32),
     Automatic(bool),
     CopyClientKey,
     CopyApiKey(String),
+    Edit {
+        request: u64,
+        revision: u64,
+        edit: Edit,
+    },
     Quit,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    pub demo: bool,
     pub port: u16,
     pub running: bool,
     pub busy: bool,
     pub automatic: bool,
     pub accounts: Vec<Account>,
-    pub api_keys: Vec<ApiKey>,
-    pub api_keys_error: Option<String>,
+    pub providers: Vec<ProviderGroup>,
+    pub oauth_models: Vec<OAuthModels>,
+    pub config_error: Option<String>,
+    pub revision: u64,
     pub models: Vec<String>,
     pub message: String,
     pub error: bool,
+    pub edited: Option<Edited>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ApiKey {
-    pub id: String,
-    pub name: String,
-    pub provider: &'static str,
-    pub disabled: bool,
-    pub masked: String,
+pub struct Edited {
+    pub request: u64,
+    pub result: Result<(), String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Account {
     pub name: String,
     pub label: String,
     pub provider: String,
     pub priority: i32,
-    pub disabled: bool,
-    pub used: Option<f64>,
-    pub reset: Option<String>,
+    pub availability: Availability,
+    pub health: Health,
 }
 
-pub fn spawn() -> (
+impl Account {
+    pub fn view(
+        file: &AuthFile,
+        probe: Option<&Result<Window, ProbeError>>,
+        now: DateTime<Utc>,
+    ) -> Account {
+        let (availability, health) = health::assess(file, probe, now);
+        Account {
+            name: file.name.clone(),
+            label: file.label.clone(),
+            provider: file.provider.clone(),
+            priority: file.priority,
+            availability,
+            health,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Mode {
+    Demo,
+    Real { start_proxy: bool },
+}
+
+impl Mode {
+    pub fn from_args(args: impl IntoIterator<Item = OsString>) -> Mode {
+        let args: Vec<OsString> = args.into_iter().skip(1).collect();
+        if args.iter().any(|a| a == "--demo") {
+            Mode::Demo
+        } else {
+            Mode::Real {
+                start_proxy: args.iter().any(|a| a == "--start-proxy"),
+            }
+        }
+    }
+}
+
+type Channels = (
     mpsc::Sender<Command>,
     mpsc::Receiver<Snapshot>,
     JoinHandle<()>,
-) {
-    spawn_with(default_paths(), PathBuf::from(PBCOPY))
+);
+
+pub fn launch(mode: &Mode) -> Channels {
+    match mode {
+        Mode::Demo => demo::spawn(),
+        Mode::Real { start_proxy } => {
+            let channels = spawn_with(default_paths(), PathBuf::from(PBCOPY));
+            if *start_proxy {
+                let _ = channels.0.send(Command::Start);
+            }
+            channels
+        }
+    }
 }
 
 fn default_paths() -> Result<Paths, String> {
@@ -99,14 +168,7 @@ fn default_paths() -> Result<Paths, String> {
     Ok(paths)
 }
 
-fn spawn_with(
-    paths: Result<Paths, String>,
-    clipboard: PathBuf,
-) -> (
-    mpsc::Sender<Command>,
-    mpsc::Receiver<Snapshot>,
-    JoinHandle<()>,
-) {
+fn spawn_with(paths: Result<Paths, String>, clipboard: PathBuf) -> Channels {
     let (command_tx, command_rx) = mpsc::channel();
     let (snapshot_tx, snapshot_rx) = mpsc::channel();
     let handle = std::thread::Builder::new()
@@ -166,7 +228,7 @@ struct Server {
 struct Worker {
     paths: Result<Paths, String>,
     clipboard: PathBuf,
-    keys: Registry,
+    catalog: Catalog,
     out: mpsc::Sender<Snapshot>,
     events: UnboundedSender<Event>,
     interrupted: tokio::sync::watch::Receiver<()>,
@@ -195,7 +257,7 @@ impl Worker {
         Worker {
             paths,
             clipboard,
-            keys: Registry::default(),
+            catalog: Catalog::default(),
             out,
             events,
             interrupted,
@@ -228,7 +290,7 @@ impl Worker {
     }
 
     async fn run(mut self, mut events: UnboundedReceiver<Event>) {
-        self.load_api_keys();
+        self.load_config();
         self.emit();
         let mut cycle = interval_at(tokio::time::Instant::now() + CYCLE, CYCLE);
         cycle.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -277,11 +339,16 @@ impl Worker {
                 self.busy("Refreshing");
                 self.refresh(self.snapshot.automatic).await;
             }
-            Command::Login(provider) => self.login(&provider).await,
+            Command::Login(provider) => self.login(provider).await,
             Command::SetPriority(name, priority) => self.set_priority(name, priority).await,
             Command::Automatic(on) => self.set_automatic(on).await,
             Command::CopyClientKey => self.copy_client_key().await,
             Command::CopyApiKey(id) => self.copy_api_key(&id).await,
+            Command::Edit {
+                request,
+                revision,
+                edit,
+            } => self.edit(request, revision, &edit),
             Command::Quit => {}
         }
     }
@@ -294,7 +361,7 @@ impl Worker {
         if self.server.is_some() {
             return self.report("Already running", false);
         }
-        self.load_api_keys();
+        self.load_config();
         self.busy("Starting");
         match self.launch().await {
             Ok(server) => {
@@ -371,7 +438,7 @@ impl Worker {
     }
 
     async fn refresh(&mut self, rebalance: bool) {
-        self.load_api_keys();
+        self.load_config();
         let api = match self.api() {
             Ok(api) => api,
             Err(reason) => return self.report(reason, true),
@@ -388,7 +455,7 @@ impl Worker {
             .await
             .map_err(|e| self.api_failed("Accounts", e))?;
         let now = Utc::now();
-        let mut usage: HashMap<String, Result<Window, String>> = HashMap::new();
+        let mut usage: HashMap<String, Result<Window, ProbeError>> = HashMap::new();
         for account in files.iter().filter(|f| !f.disabled) {
             let Some(provider) = Provider::parse(&account.provider) else {
                 continue;
@@ -399,11 +466,9 @@ impl Worker {
                 status = probe(api, provider, account, now) => status,
             };
             match status {
-                Err(ApiError::Rejected(code)) => {
-                    return Err(self.api_failed("Usage", ApiError::Rejected(code)));
-                }
-                result => {
-                    usage.insert(account.name.clone(), result.map_err(|e| e.to_string()));
+                Err(code) => return Err(self.api_failed("Usage", ApiError::Rejected(code))),
+                Ok(result) => {
+                    usage.insert(account.name.clone(), result);
                 }
             }
         }
@@ -471,7 +536,7 @@ impl Worker {
         }
         self.snapshot.accounts = files
             .iter()
-            .map(|f| account_view(f, usage.get(&f.name)))
+            .map(|f| Account::view(f, usage.get(&f.name), now))
             .collect();
         if notes.is_empty() {
             notes.push(format!(
@@ -500,7 +565,6 @@ impl Worker {
                 for account in &mut self.snapshot.accounts {
                     if let Some(file) = files.iter().find(|f| f.name == account.name) {
                         account.priority = file.priority;
-                        account.disabled = file.disabled;
                     }
                 }
                 let note = if self.snapshot.automatic {
@@ -540,52 +604,94 @@ impl Worker {
         }
     }
 
-    fn load_api_keys(&mut self) {
+    fn current_config(&self) -> Result<Value, String> {
+        let paths = self.paths()?;
+        match files::read_raw(&paths)? {
+            Some(raw) => {
+                files::check(&paths, &raw)?;
+                serde_json::from_slice(&raw).map_err(|_| "Invalid Relay configuration".into())
+            }
+            None => Ok(json!({})),
+        }
+    }
+
+    fn load_config(&mut self) {
         let loaded = self
-            .paths()
-            .and_then(|paths| keys::load(&paths))
-            .and_then(|found| self.keys.replace(found));
-        self.snapshot.api_keys_error = match loaded {
+            .current_config()
+            .and_then(|doc| self.catalog.load(&doc));
+        self.snapshot.config_error = match loaded {
             Ok(()) => None,
             Err(reason) => {
-                self.keys.clear();
-                Some(format!("Cannot read API keys: {reason}"))
+                self.catalog.clear();
+                Some(format!("Cannot read provider settings: {reason}"))
             }
         };
-        self.snapshot.api_keys = self
-            .keys
-            .entries()
-            .map(|(id, key)| ApiKey {
-                id: id.to_string(),
-                name: key.name.clone(),
-                provider: key.slot.kind.title(),
-                disabled: key.disabled,
-                masked: key.secret.masked(),
-            })
-            .collect();
+        self.snapshot.providers = self.catalog.providers();
+        self.snapshot.oauth_models = self.catalog.oauth_models();
+        self.snapshot.revision = self.catalog.revision();
+    }
+
+    fn edit(&mut self, request: u64, revision: u64, edit: &Edit) {
+        let result = self.save(revision, edit);
+        self.load_config();
+        let (message, error) = match &result {
+            Ok(summary) => (summary.clone(), false),
+            Err(reason) => (reason.clone(), true),
+        };
+        self.snapshot.edited = Some(Edited {
+            request,
+            result: result.map(drop),
+        });
+        self.report(message, error);
+    }
+
+    fn save(&mut self, revision: u64, edit: &Edit) -> Result<String, String> {
+        if self.server.is_some() {
+            return Err(STOP_TO_SAVE.into());
+        }
+        let paths = self.paths()?;
+        if child::port_in_use(paths.port) {
+            return Err(format!(
+                "Port {} is in use by another Relay or proxy. Quit it before saving changes.",
+                paths.port
+            ));
+        }
+        let lock = files::lock_for_write(&paths)?;
+        if files::read_raw(&paths)?.is_none() {
+            files::prepare(&paths)?;
+        }
+        let doc = self.current_config()?;
+        if !self.catalog.is_current(&doc, revision) {
+            return Err(STALE.into());
+        }
+        let (next, summary) = edit::apply(&self.catalog, &doc, edit)?;
+        let raw = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
+        files::check(&paths, &raw)?;
+        files::replace_config(&lock, &paths, &raw)?;
+        Ok(summary)
     }
 
     async fn copy_api_key(&mut self, id: &str) {
-        let current = match self.paths().and_then(|paths| keys::load(&paths)) {
+        let current = match self.current_config() {
             Ok(current) => current,
             Err(reason) => return self.report(format!("Cannot read API keys: {reason}"), true),
         };
-        let key = match self.keys.select(id, &current) {
-            Ok(key) => key,
+        let secret = match self.catalog.select_key(id, &current) {
+            Ok(secret) => secret,
             Err(Rejected::Unknown) => {
                 return self.report("Unknown API key; refresh and try again", true);
             }
             Err(Rejected::Stale) => {
-                self.load_api_keys();
+                self.load_config();
                 return self.report("API keys changed; list updated, copy again", true);
             }
         };
-        let copied = format!(
-            "Copied {} key {}",
-            key.slot.kind.title(),
-            key.secret.masked()
-        );
-        match pbcopy(&self.clipboard, key.secret.expose()).await {
+        let kind = self
+            .catalog
+            .key(id)
+            .map_or("API", |(slot, _)| slot.group.kind.title());
+        let copied = format!("Copied {kind} key {}", secret.masked());
+        match pbcopy(&self.clipboard, secret.expose()).await {
             Ok(()) => self.report(copied, false),
             Err(reason) => self.report(reason, true),
         }
@@ -604,10 +710,7 @@ impl Worker {
         }
     }
 
-    async fn login(&mut self, name: &str) {
-        let Some(provider) = Provider::parse(name) else {
-            return self.report(format!("Unknown provider {name}"), true);
-        };
+    async fn login(&mut self, provider: Provider) {
         let api = match self.api() {
             Ok(api) => api,
             Err(reason) => return self.report(reason, true),
@@ -670,39 +773,24 @@ async fn probe(
     provider: Provider,
     account: &AuthFile,
     now: DateTime<Utc>,
-) -> Result<Window, ApiError> {
-    let unavailable = |reason: &str| ApiError::Transport(reason.to_string());
-    let index = account
-        .auth_index
-        .as_deref()
-        .ok_or_else(|| unavailable("no auth index"))?;
-    let headers = provider.usage_headers(account).map_err(unavailable)?;
-    let (status, body) = api.api_call(index, provider.usage_url(), &headers).await?;
-    if status != 200 {
-        return Err(unavailable(&format!("HTTP {status}")));
-    }
-    let data: serde_json::Value = serde_json::from_str(&body).map_err(|_| ApiError::BadJson)?;
-    provider.weekly(&data, now).map_err(unavailable)
-}
-
-fn account_view(file: &AuthFile, usage: Option<&Result<Window, String>>) -> Account {
-    let window = usage.and_then(|u| u.as_ref().ok());
-    Account {
-        name: file.name.clone(),
-        label: file.label.clone(),
-        provider: file.provider.clone(),
-        priority: file.priority,
-        disabled: file.disabled,
-        used: window.map(|w| w.used_percent),
-        reset: window.map(|w| short_time(w.resets_at)),
-    }
-}
-
-fn short_time(moment: DateTime<Utc>) -> String {
-    moment
-        .with_timezone(&Local)
-        .format("%a %-d %b %H:%M")
-        .to_string()
+) -> Result<Result<Window, ProbeError>, u16> {
+    let Some(index) = account.auth_index.as_deref() else {
+        return Ok(Err(ProbeError::NoAuthIndex));
+    };
+    let Ok(headers) = provider.usage_headers(account) else {
+        return Ok(Err(ProbeError::NoAccountId));
+    };
+    let body = match api.api_call(index, provider.usage_url(), &headers).await {
+        Err(ApiError::Rejected(code)) => return Err(code),
+        Err(ApiError::BadJson) => return Ok(Err(ProbeError::Unrecognized)),
+        Err(_) => return Ok(Err(ProbeError::Unreachable)),
+        Ok((200, body)) => body,
+        Ok((status, _)) => return Ok(Err(ProbeError::Status(status))),
+    };
+    Ok(serde_json::from_str(&body)
+        .ok()
+        .and_then(|data: Value| provider.weekly(&data, now).ok())
+        .ok_or(ProbeError::Unrecognized))
 }
 
 async fn pbcopy(program: &std::path::Path, text: &str) -> Result<(), String> {
@@ -740,7 +828,8 @@ async fn pbcopy(program: &std::path::Path, text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     use super::*;
 
@@ -758,6 +847,14 @@ mod tests {
         let root = std::env::temp_dir().join(format!("relay-{tag}-{}", u64::from_ne_bytes(bytes)));
         std::fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    fn temp_paths(root: &std::path::Path, launcher: PathBuf) -> Paths {
+        Paths {
+            data: root.join("Relay"),
+            launcher,
+            port: free_port(),
+        }
     }
 
     fn until(
@@ -781,35 +878,14 @@ mod tests {
         until(snapshots, what, |s| !s.busy)
     }
 
-    #[test]
-    fn missing_launcher_reports_error_without_creating_data() {
-        let root = temp_root("missing");
-        let paths = Paths {
-            data: root.join("Relay"),
-            launcher: root.join("cpa-launcher"),
-            port: free_port(),
-        };
-        let (commands, snapshots, handle) =
-            spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
-        let first = snapshots.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(!first.running && first.automatic && !first.busy);
-        commands.send(Command::Start).unwrap();
-        let failed = settled(&snapshots, "start");
-        assert!(failed.error && !failed.running, "{failed:?}");
-        assert!(!paths.data.exists());
-        commands.send(Command::Login("gemini".into())).unwrap();
-        assert!(settled(&snapshots, "login").error);
-        drop(commands);
-        handle.join().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     const CLIENT: &str = "client-fixture-0000000000000000";
     const MANAGEMENT: &str = "management-fixture-000000000000";
     const CLAUDE_A: &str = "sk-ant-fixture-aaaa-1111";
     const CLAUDE_B: &str = "sk-ant-fixture-bbbb-2222";
     const OPENAI: &str = "sk-openai-fixture-cccc-3333";
     const REPLACED: &str = "sk-ant-fixture-dddd-4444";
+    const TYPED: &str = "sk-typed-fixture-eeee-5555";
+    const ACCOUNT: &str = r#"{"type":"claude","refresh_token":"oauth-fixture-ffff-6666"}"#;
 
     fn write_config(paths: &Paths, claude_b: &str) {
         let secrets = files::Secrets {
@@ -817,15 +893,27 @@ mod tests {
             management_key: MANAGEMENT.into(),
         };
         let mut doc = files::config_document(paths, &secrets);
-        doc["api-keys"] = serde_json::json!({
+        doc["api-keys"] = json!({
             "claude": [{"keys": [{"api-key": CLAUDE_A}, {"api-key": claude_b}]}],
             "openai-compatibility": [{"name": "local", "disabled": true, "keys": [{"api-key": OPENAI}]}],
         });
         let path = paths.config();
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, doc.to_string()).unwrap();
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn fixture(tag: &str) -> (PathBuf, Paths) {
+        let root = temp_root(tag);
+        let paths = temp_paths(&root, root.join("cpa-launcher"));
+        std::fs::create_dir_all(paths.auth()).unwrap();
+        std::fs::set_permissions(&paths.data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(paths.auth(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_config(&paths, CLAUDE_B);
+        let account = paths.auth().join("claude-a.json");
+        std::fs::write(&account, ACCOUNT).unwrap();
+        std::fs::set_permissions(&account, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (root, paths)
     }
 
     fn fake_clipboard(root: &std::path::Path) -> (PathBuf, PathBuf) {
@@ -839,49 +927,104 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         (script, out)
     }
 
     fn assert_no_secrets(text: &str) {
-        for secret in [CLIENT, MANAGEMENT, CLAUDE_A, CLAUDE_B, OPENAI, REPLACED] {
+        for secret in [
+            CLIENT,
+            MANAGEMENT,
+            CLAUDE_A,
+            CLAUDE_B,
+            OPENAI,
+            REPLACED,
+            TYPED,
+            "oauth-fixture",
+        ] {
             assert!(!text.contains(secret), "secret leaked: {text}");
         }
     }
 
+    fn config(paths: &Paths) -> Value {
+        serde_json::from_slice(&std::fs::read(paths.config()).unwrap()).unwrap()
+    }
+
+    fn edit(snapshot: &Snapshot, request: u64, edit: Edit) -> Command {
+        Command::Edit {
+            request,
+            revision: snapshot.revision,
+            edit,
+        }
+    }
+
+    fn add_gateway(name: &str) -> Edit {
+        Edit::SaveGroup {
+            group: None,
+            draft: GroupDraft {
+                kind: Kind::OpenAiCompatible,
+                name: name.into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                keys: vec![KeyDraft::New(Secret::new(TYPED))],
+            },
+        }
+    }
+
+    #[test]
+    fn missing_launcher_reports_error_without_creating_data() {
+        let root = temp_root("missing");
+        let paths = temp_paths(&root, root.join("cpa-launcher"));
+        let (commands, snapshots, handle) =
+            spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
+        let first = snapshots.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!first.running && first.automatic && !first.busy && !first.demo);
+        commands.send(Command::Start).unwrap();
+        let failed = settled(&snapshots, "start");
+        assert!(failed.error && !failed.running, "{failed:?}");
+        assert!(!paths.data.exists());
+        commands.send(Command::Login(Provider::Codex)).unwrap();
+        assert!(settled(&snapshots, "login").error);
+        drop(commands);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn api_keys_list_masked_and_copy_by_opaque_id() {
-        let root = temp_root("api-keys");
-        let paths = Paths {
-            data: root.join("Relay"),
-            launcher: root.join("cpa-launcher"),
-            port: free_port(),
-        };
-        std::fs::create_dir_all(paths.auth()).unwrap();
-        write_config(&paths, CLAUDE_B);
+        let (root, paths) = fixture("api-keys");
         let (clipboard, copied) = fake_clipboard(&root);
         let (commands, snapshots, handle) = spawn_with(Ok(paths.clone()), clipboard);
 
         let first = snapshots.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_no_secrets(&format!("{first:?}"));
-        assert_eq!(first.api_keys_error, None);
-        let listed: Vec<(&str, &str, bool, &str)> = first
-            .api_keys
+        assert_eq!(first.config_error, None);
+        let listed: Vec<(&str, Kind, bool, Vec<&str>)> = first
+            .providers
             .iter()
-            .map(|k| (k.name.as_str(), k.provider, k.disabled, k.masked.as_str()))
+            .map(|g| {
+                (
+                    g.name.as_str(),
+                    g.kind,
+                    g.enabled,
+                    g.keys.iter().map(|k| k.masked.as_str()).collect(),
+                )
+            })
             .collect();
         assert_eq!(
             listed,
             [
-                ("Claude group 1 · key 1", "Claude", false, "••••1111"),
-                ("Claude group 1 · key 2", "Claude", false, "••••2222"),
-                ("local", "OpenAI-compatible", true, "••••3333"),
+                (
+                    "Claude group 1",
+                    Kind::Claude,
+                    true,
+                    vec!["••••1111", "••••2222"]
+                ),
+                ("local", Kind::OpenAiCompatible, false, vec!["••••3333"]),
             ]
         );
         assert!(!copied.exists());
 
-        let disabled = first.api_keys[2].id.clone();
+        let disabled = first.providers[1].keys[0].id.clone();
         let command = Command::CopyApiKey(disabled.clone());
         assert_no_secrets(&format!("{command:?}"));
         commands.send(command).unwrap();
@@ -890,10 +1033,9 @@ mod tests {
         assert_eq!(done.message, "Copied OpenAI-compatible key ••••3333");
         assert_no_secrets(&format!("{done:?}"));
         assert_eq!(std::fs::read_to_string(&copied).unwrap(), OPENAI);
-        assert!(done.api_keys[2].disabled);
 
         commands
-            .send(Command::CopyApiKey(first.api_keys[0].id.clone()))
+            .send(Command::CopyApiKey(first.providers[0].keys[0].id.clone()))
             .unwrap();
         assert!(!settled(&snapshots, "copy first").error);
         assert_eq!(std::fs::read_to_string(&copied).unwrap(), CLAUDE_A);
@@ -904,7 +1046,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&copied).unwrap(), CLAUDE_A);
 
         write_config(&paths, REPLACED);
-        let stale_id = first.api_keys[1].id.clone();
+        let stale_id = first.providers[0].keys[1].id.clone();
         commands
             .send(Command::CopyApiKey(stale_id.clone()))
             .unwrap();
@@ -915,19 +1057,19 @@ mod tests {
         );
         assert_no_secrets(&format!("{stale:?}"));
         assert_eq!(std::fs::read_to_string(&copied).unwrap(), CLAUDE_A);
-        assert_eq!(stale.api_keys[1].masked, "••••4444");
-        assert_ne!(stale.api_keys[1].id, stale_id);
-        assert_eq!(stale.api_keys[0].id, first.api_keys[0].id);
+        assert_eq!(stale.providers[0].keys[1].masked, "••••4444");
+        assert_ne!(stale.providers[0].keys[1].id, stale_id);
+        assert_eq!(stale.providers[0].keys[0].id, first.providers[0].keys[0].id);
 
         commands
-            .send(Command::CopyApiKey(stale.api_keys[1].id.clone()))
+            .send(Command::CopyApiKey(stale.providers[0].keys[1].id.clone()))
             .unwrap();
         assert!(!settled(&snapshots, "copy replaced").error);
         assert_eq!(std::fs::read_to_string(&copied).unwrap(), REPLACED);
 
         std::fs::write(paths.config(), "{}").unwrap();
         commands
-            .send(Command::CopyApiKey(stale.api_keys[0].id.clone()))
+            .send(Command::CopyApiKey(stale.providers[0].keys[0].id.clone()))
             .unwrap();
         let invalid = settled(&snapshots, "invalid config");
         assert!(invalid.error, "{invalid:?}");
@@ -941,23 +1083,12 @@ mod tests {
 
     #[test]
     fn invalid_config_lists_no_api_keys() {
-        let root = temp_root("api-keys-invalid");
-        let paths = Paths {
-            data: root.join("Relay"),
-            launcher: root.join("cpa-launcher"),
-            port: free_port(),
-        };
-        std::fs::create_dir_all(&paths.data).unwrap();
-        write_config(&paths, CLAUDE_B);
-        std::fs::set_permissions(
-            paths.config(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o644),
-        )
-        .unwrap();
+        let (root, paths) = fixture("api-keys-invalid");
+        std::fs::set_permissions(paths.config(), std::fs::Permissions::from_mode(0o644)).unwrap();
         let (commands, snapshots, handle) = spawn_with(Ok(paths), root.join("no-clipboard"));
         let first = snapshots.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(first.api_keys.is_empty());
-        assert!(first.api_keys_error.is_some());
+        assert!(first.providers.is_empty());
+        assert!(first.config_error.is_some());
         assert_no_secrets(&format!("{first:?}"));
         drop(commands);
         handle.join().unwrap();
@@ -965,15 +1096,171 @@ mod tests {
     }
 
     #[test]
+    fn edits_write_privately_keep_credentials_and_reject_stale_revisions() {
+        let (root, paths) = fixture("edits");
+        let account = std::fs::read(paths.auth().join("claude-a.json")).unwrap();
+        let (commands, snapshots, handle) =
+            spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
+        let first = settled(&snapshots, "initial");
+
+        commands
+            .send(edit(&first, 7, add_gateway("Gateway")))
+            .unwrap();
+        let added = settled(&snapshots, "add");
+        assert_eq!(
+            added.edited,
+            Some(Edited {
+                request: 7,
+                result: Ok(())
+            }),
+            "{added:?}"
+        );
+        assert_no_secrets(&format!("{added:?}"));
+        assert_ne!(added.revision, first.revision);
+        assert_eq!(added.providers.len(), 3);
+        let doc = config(&paths);
+        assert_eq!(doc["access"]["api-keys"], json!([CLIENT]));
+        assert_eq!(doc["management"]["secret-key"], MANAGEMENT);
+        assert_eq!(
+            doc["api-keys"]["claude"][0]["keys"],
+            json!([{"api-key": CLAUDE_A}, {"api-key": CLAUDE_B}])
+        );
+        assert_eq!(
+            doc["api-keys"]["openai-compatibility"][1],
+            json!({"name": "Gateway", "base-url": "http://127.0.0.1:9/v1", "keys": [{"api-key": TYPED}]})
+        );
+        assert_eq!(
+            std::fs::metadata(paths.config()).unwrap().mode() & 0o777,
+            0o600
+        );
+
+        let claude = added.providers[0].id.clone();
+        commands
+            .send(edit(
+                &added,
+                8,
+                Edit::SetEnabled {
+                    group: claude.clone(),
+                    enabled: false,
+                },
+            ))
+            .unwrap();
+        let parked = settled(&snapshots, "disable claude");
+        assert!(!parked.error, "{parked:?}");
+        let doc = config(&paths);
+        assert!(doc["api-keys"].get("claude").is_none());
+        assert_eq!(
+            doc[providers::PARKED]["claude"][0]["keys"][0]["api-key"],
+            CLAUDE_A
+        );
+
+        let before = std::fs::read(paths.config()).unwrap();
+        commands
+            .send(edit(
+                &first,
+                9,
+                Edit::Delete {
+                    group: claude,
+                    confirm: "Claude group 1".into(),
+                },
+            ))
+            .unwrap();
+        let stale = settled(&snapshots, "stale revision");
+        assert_eq!(stale.message, STALE);
+        assert_eq!(stale.edited.as_ref().map(|e| e.request), Some(9));
+        assert_eq!(std::fs::read(paths.config()).unwrap(), before);
+
+        write_config(&paths, REPLACED);
+        let external = std::fs::read(paths.config()).unwrap();
+        commands
+            .send(edit(&parked, 10, add_gateway("Other")))
+            .unwrap();
+        let changed = settled(&snapshots, "changed on disk");
+        assert_eq!(changed.message, STALE);
+        assert_eq!(std::fs::read(paths.config()).unwrap(), external);
+        assert_eq!(changed.providers[0].keys[1].masked, "••••4444");
+
+        commands
+            .send(edit(&changed, 11, add_gateway("local")))
+            .unwrap();
+        let duplicate = settled(&snapshots, "duplicate name");
+        assert!(duplicate.error && duplicate.message.contains("named local"));
+        assert_eq!(std::fs::read(paths.config()).unwrap(), external);
+
+        assert_eq!(
+            std::fs::read(paths.auth().join("claude-a.json")).unwrap(),
+            account
+        );
+        drop(commands);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saves_wait_for_other_instances_and_create_missing_config() {
+        let (root, paths) = fixture("guards");
+        let (commands, snapshots, handle) =
+            spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
+        let first = settled(&snapshots, "initial");
+        let before = std::fs::read(paths.config()).unwrap();
+
+        let squatter = TcpListener::bind(("127.0.0.1", paths.port)).unwrap();
+        commands
+            .send(edit(&first, 1, add_gateway("Gateway")))
+            .unwrap();
+        let busy_port = settled(&snapshots, "port in use");
+        assert!(
+            busy_port.error && busy_port.message.contains("in use"),
+            "{busy_port:?}"
+        );
+        drop(squatter);
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(paths.auth())
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        commands
+            .send(edit(&first, 2, add_gateway("Gateway")))
+            .unwrap();
+        let locked = settled(&snapshots, "accounts locked");
+        assert!(locked.error && locked.message.contains("Another Relay"));
+        assert_eq!(std::fs::read(paths.config()).unwrap(), before);
+        drop(held);
+
+        std::fs::remove_file(paths.config()).unwrap();
+        commands.send(Command::Refresh).unwrap();
+        let empty = settled(&snapshots, "no config");
+        assert!(empty.providers.is_empty() && empty.config_error.is_none());
+        commands
+            .send(edit(&empty, 3, add_gateway("Gateway")))
+            .unwrap();
+        let created = settled(&snapshots, "created");
+        assert!(!created.error, "{created:?}");
+        let doc = config(&paths);
+        assert_eq!(
+            doc["api-keys"]["openai-compatibility"][0]["name"],
+            "Gateway"
+        );
+        assert_eq!(doc["access"]["api-keys"][0].as_str().unwrap().len(), 64);
+        drop(commands);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn real_launcher() -> PathBuf {
+        PathBuf::from(std::env::var("RELAY_LAUNCHER").expect("RELAY_LAUNCHER"))
+    }
+
+    #[test]
     #[ignore = "needs RELAY_LAUNCHER pointing at a built cpa-launcher"]
     fn real_launcher_lifecycle() {
-        let launcher = PathBuf::from(std::env::var("RELAY_LAUNCHER").expect("RELAY_LAUNCHER"));
         let root = temp_root("lifecycle");
-        let paths = Paths {
-            data: root.join("Relay"),
-            launcher,
-            port: free_port(),
-        };
+        let paths = temp_paths(&root, real_launcher());
         let (commands, snapshots, handle) =
             spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
         settled(&snapshots, "initial");
@@ -991,8 +1278,7 @@ mod tests {
                 format!(r#"{{"type": "fixture", "priority": {priority}, "label": "{name}"}}"#);
             let path = paths.auth().join(name);
             std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-                .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
 
         commands.send(Command::Start).unwrap();
@@ -1011,10 +1297,8 @@ mod tests {
             ]
         );
         assert!(
-            running
-                .accounts
-                .iter()
-                .all(|a| a.used.is_none() && a.reset.is_none())
+            running.accounts.iter().all(|a| a.health.usage.is_none()
+                && a.health.quota == Check::Unknown(Unknown::Unsupported))
         );
         assert_eq!(
             std::fs::metadata(paths.config()).unwrap().mode() & 0o777,
@@ -1028,6 +1312,15 @@ mod tests {
             std::fs::metadata(paths.auth()).unwrap().mode() & 0o777,
             0o700
         );
+
+        let before = std::fs::read(paths.config()).unwrap();
+        commands
+            .send(edit(&running, 1, add_gateway("Gateway")))
+            .unwrap();
+        let live = settled(&snapshots, "live edit");
+        assert_eq!(live.message, STOP_TO_SAVE);
+        assert!(live.running);
+        assert_eq!(std::fs::read(paths.config()).unwrap(), before);
 
         commands.send(Command::Refresh).unwrap();
         let refreshed = settled(&snapshots, "refresh");
@@ -1072,6 +1365,119 @@ mod tests {
         assert!(!last.error);
         handle.join().unwrap();
         TcpListener::bind(("127.0.0.1", paths.port)).expect("port released after disconnect");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs RELAY_LAUNCHER pointing at a built cpa-launcher"]
+    fn real_launcher_serves_saved_models_and_rejects_live_writes() {
+        let root = temp_root("models");
+        let paths = temp_paths(&root, real_launcher());
+        let (commands, snapshots, handle) =
+            spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
+        let mut state = settled(&snapshots, "initial");
+        let alias = |name: &str, alias: &str| Alias {
+            name: name.into(),
+            alias: alias.into(),
+        };
+        let mut request = 0;
+        let mut apply = |state: &Snapshot, change: Edit| {
+            request += 1;
+            commands.send(edit(state, request, change)).unwrap();
+            let next = settled(&snapshots, "edit");
+            assert_eq!(
+                next.edited,
+                Some(Edited {
+                    request,
+                    result: Ok(())
+                }),
+                "{next:?}"
+            );
+            next
+        };
+        state = apply(&state, add_gateway("Gateway"));
+        state = apply(
+            &state,
+            Edit::GroupModels {
+                group: state.providers[0].id.clone(),
+                models: vec![alias("llama3.1:8b", "llama-local")],
+            },
+        );
+        state = apply(
+            &state,
+            Edit::SaveGroup {
+                group: None,
+                draft: GroupDraft {
+                    kind: Kind::Claude,
+                    name: "Parked".into(),
+                    base_url: "https://api.example.com".into(),
+                    keys: vec![KeyDraft::New(Secret::new(CLAUDE_A))],
+                },
+            },
+        );
+        let parked = state
+            .providers
+            .iter()
+            .find(|g| g.name == "Parked")
+            .unwrap()
+            .id
+            .clone();
+        state = apply(
+            &state,
+            Edit::GroupModels {
+                group: parked,
+                models: vec![alias("claude-x", "parked-alias")],
+            },
+        );
+        let parked = state
+            .providers
+            .iter()
+            .find(|g| g.name == "Parked")
+            .unwrap()
+            .id
+            .clone();
+        state = apply(
+            &state,
+            Edit::SetEnabled {
+                group: parked,
+                enabled: false,
+            },
+        );
+        apply(
+            &state,
+            Edit::OAuthModels {
+                provider: Provider::Claude,
+                aliases: vec![alias("claude-opus-4-5", "opus")],
+                excluded: vec!["claude-3-*".into()],
+            },
+        );
+        let doc = config(&paths);
+        assert!(doc["api-keys"].get("claude").is_none());
+        assert_eq!(doc[providers::PARKED]["claude"][0]["name"], "Parked");
+
+        let channels = commands.clone();
+        channels.send(Command::Start).unwrap();
+        let running = settled(&snapshots, "start");
+        assert!(running.running && !running.error, "{running:?}");
+        assert!(
+            running.models.contains(&"llama-local".to_string()),
+            "{running:?}"
+        );
+        assert!(!running.models.contains(&"parked-alias".to_string()));
+
+        let mut raw = std::fs::read(paths.config()).unwrap();
+        raw.push(b'\n');
+        std::fs::write(paths.config(), raw).unwrap();
+        channels.send(Command::Refresh).unwrap();
+        let rejected = settled(&snapshots, "live write");
+        assert!(rejected.error, "{rejected:?}");
+        assert!(rejected.message.contains("rejected"), "{rejected:?}");
+
+        channels.send(Command::Stop).unwrap();
+        settled(&snapshots, "stop");
+        drop(channels);
+        drop(commands);
+        handle.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

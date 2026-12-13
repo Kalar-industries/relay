@@ -19,10 +19,18 @@ The build signs the app locally. This preview has no notarized installer. The ap
 
 1. Select **Start proxy** or press Command-Shift-P.
 2. In **Accounts**, select **Add Claude** or **Add Codex**. Complete sign-in in your browser.
-3. Set your client's base URL to `http://127.0.0.1:18327/v1`. Select **Copy API key** and paste the key into your client's secret settings.
+3. Set your client's base URL to `http://127.0.0.1:18327/v1`. Select **Copy client key** and paste the key into your client's secret settings.
 4. Open **Models** to find and copy a model ID. Type to filter the list. Press Escape to clear the filter.
 
 Closing the window leaves the proxy running. Use the menu bar icon to reopen Relay. Press Command-Q to stop the proxy and quit.
+
+## Manage accounts and models
+
+Open **Accounts** to see OAuth sign-ins and API providers. Select **Issues** to find accounts that need attention. Expand a provider to copy an individual key or change its settings. The client key on **Overview** connects a client to Relay.
+
+Stop the proxy before you save provider or model changes. This interrupts clients on all connected machines. On **Accounts**, use **Add API provider** for Claude or an OpenAI-compatible endpoint. On **Models**, choose a provider under **Model aliases**. Add the model names and aliases, then select **Save models**. You can also hide models for Claude and Codex sign-ins. Start the proxy to apply your changes.
+
+Select **Open demo** in the sidebar to try the controls with sample data. Press Command-Shift-P in the demo window to stop the simulated proxy before editing. Closing the demo discards its changes. You can also run `open -n dist/Relay.app --args --demo`.
 
 ## Account priority
 

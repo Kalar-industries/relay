@@ -60,7 +60,7 @@ pub async fn wait(api: Api, state: String) -> Result<(), String> {
         match api.login_status(&state).await {
             Ok(LoginStatus::Wait) => {}
             Ok(LoginStatus::Ok) => return Ok(()),
-            Ok(LoginStatus::Failed(reason)) => return Err(reason),
+            Ok(LoginStatus::Failed) => return Err("the provider did not complete sign-in".into()),
             Err(ApiError::Transport(_)) => {}
             Err(error) => return Err(error.to_string()),
         }
