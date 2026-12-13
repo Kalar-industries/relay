@@ -32,15 +32,17 @@ In **Accounts**, select **All**, **Claude**, **Codex**, **API key**, **Disabled*
 
 Use the switch on a collapsed account to enable or disable it. OAuth changes apply immediately. An API provider switch affects every key in that group.
 
-To change an API provider or model, select **Stop proxy** in Settings. This disconnects clients. Relay never stops them for an edit.
+To change an API provider or its models, select **Stop proxy** in Settings. This disconnects clients. Relay never stops them for an edit.
 
 Relay skips health checks for Claude keys that exclude all models with `*`. If every key excludes all models, the group shows **Disabled**. A key inherits the group rules unless it supplies its own list, including an empty list. For a single key with a legacy `*` rule, the switch tells you when enabling removes `*`. Other exclusions stay in place. Relay leaves group-wide rules and multi-key exclusions unchanged.
 
 - In **Accounts**, select **Add API provider** for Claude or an OpenAI-compatible endpoint. Expand a provider to copy a key or change its settings.
+- Expand an account and select **Models**. For a Claude or Codex sign-in, a switch changes access immediately for that sign-in only. Each switch includes all aliases for that model.
+- For Claude API keys, use the switch under the selected key. All keys in an OpenAI-compatible group share one model list. Start the proxy once to discover default models.
 - In **Models**, select **Enable models**. Choose a provider and turn a model on or off. Start the proxy once to load sign-in models.
 - In **Aliases and exclusions**, enter a model name such as `claude-sonnet-4-5` and an alias such as `sonnet`. Select **Add**, then **Save models**. For OAuth providers, you can also hide a model or a prefix such as `gpt-5-*`.
 
-Start the proxy again to apply changes. In **Settings**, select **Open demo** to try the controls with simulated traffic and cooldowns. The demo keeps changes in memory, spends no credits, and opens no port. Closing the demo discards its changes. You can also run `open -n dist/Relay.app --args --demo`.
+Restart the proxy to apply API changes. In **Settings**, select **Open demo** to try the controls with simulated traffic and cooldowns. The demo keeps changes in memory, spends no credits, and opens no port. Closing the demo discards its changes. You can also run `open -n dist/Relay.app --args --demo`.
 
 ## Account priority
 
@@ -56,7 +58,7 @@ Turn off **Automatic priority** and expand a sign-in to edit values with **+** a
 
 **Settings** shows the linked CLIProxyAPI SDK version from the launcher's Go build information. **Check for updates** contacts the official GitHub release API only when selected. It reports the installed and latest stable versions or an error. It never installs an update.
 
-On **Overview**, **Last used** shows the account for the last completed request. **Likely next** uses current priority to predict the next account. Model support, cooldowns, and session affinity can change the route. Expand a sign-in in **Accounts** for the weekly forecast and reset time. Estimates assume the current window's average rate continues. Missing reset clocks, elapsed resets, and insufficient data stay unknown. The app also shows the five-hour window when reported.
+On **Overview**, **Last used** shows the account for the last completed request. **Likely next** uses current priority to predict the next account. Model support, cooldowns, and session affinity can change the route. Expand a sign-in in **Accounts** for the weekly forecast and reset time. Estimates assume the current window's average rate continues. Missing reset clocks, elapsed resets, and insufficient data stay unknown. Account headers show the remaining weekly and five-hour quotas and the time to reset. Claude cards also show Opus and Fable limits when reported. Missing or expired windows show no balance. API cards have no provider quota.
 
 The local T3 hub can read Claude and Codex quota and Codex reset availability. Relay limits the compatibility route to those three provider lookups. Redeem a credit from Relay.
 
@@ -72,7 +74,9 @@ Expand an account to edit its label or priority, relink, delete, or check it. De
 
 Quota checks also look for provider-issued reset credits. Codex uses its rate-limit-reset-credit API. Claude uses reported `cedar_ember` grants. Billing balances are never counted as reset credits. Redemption requires confirmation of the displayed account and specific credit. Relay checks fresh identity and availability, uses a stable retry identifier, and clears only that account's proxy cooldown after a confirmed reset. Claude redemption requires that sign-in's SDK organization identity. When data is unavailable, the app shows unknown. The official Claude Usage page opens only after account confirmation. Verify the browser account before using a reset there.
 
-Model switches are per provider. Save while stopped, then start to apply. Off hides the model and its aliases. **Off · turn on** restores stored alias options. Claude API key overrides get the same exclusions. Existing exclusion patterns remain in effect and can prevent re-enabling a model. Account-specific OAuth model exclusion overrides must be removed before using provider switches. Conflicting saves and starts fail closed. All writes use the existing revision, private-file and exclusive-lock checks. The demo uses memory-only samples for these controls, checks, and resets.
+Turn a model back on with the same switch, even after a restart. Relay preserves aliases and existing exclusion rules. Conflicting provider rules can prevent edits. API changes require the current configuration revision and an exclusive lock.
+
+Switches on the **Models** page are per provider. Save while stopped, then start to apply. Off hides the model and its aliases. **Off · turn on** restores stored alias options. Claude API key overrides get the same exclusions. Existing exclusion patterns remain in effect and can prevent re-enabling a model. Account-specific OAuth model exclusion overrides must be removed before using provider switches. Conflicting saves and starts fail closed. All writes use the existing revision, private-file and exclusive-lock checks. The demo uses memory-only samples for these controls, checks, and resets.
 
 ## Local data
 
