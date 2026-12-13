@@ -378,7 +378,7 @@ impl Relay {
                 d.child(label(n.clone(), 12., MUTED))
             })
             .child(label(
-                match a.five_hour {
+                match a.additional.five_hour {
                     Some(w) if w.resets_at <= chrono::Utc::now() => {
                         "5-hour reset reached; check quota again".into()
                     }

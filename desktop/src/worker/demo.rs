@@ -230,11 +230,25 @@ impl Demo {
         };
         for a in &mut self.snapshot.accounts {
             a.identity = format!("demo-{}", a.name);
-            a.five_hour = Some(Window {
-                used_percent: 23.,
-                resets_at: now + Duration::hours(3),
-                exhausted: false,
-            });
+            if a.health.usage.is_some() {
+                a.additional.five_hour = Some(Window {
+                    used_percent: 23.,
+                    resets_at: self.started + Duration::hours(3),
+                    exhausted: false,
+                });
+                if a.name == "claude-work.json" {
+                    a.additional.opus = Some(Window {
+                        used_percent: 63.,
+                        resets_at: self.started + Duration::days(4),
+                        exhausted: false,
+                    });
+                    a.additional.fable = Some(Window {
+                        used_percent: 12.,
+                        resets_at: self.started + Duration::days(5) + Duration::minutes(241),
+                        exhausted: false,
+                    });
+                }
+            }
             activity.accounts.push(Identity {
                 cooldowns: Some(
                     if a.name == "codex-night.json" && !self.cleared.contains(&a.index) {

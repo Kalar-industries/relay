@@ -14,6 +14,13 @@ pub struct Window {
     pub exhausted: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AdditionalWindows {
+    pub five_hour: Option<Window>,
+    pub opus: Option<Window>,
+    pub fable: Option<Window>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     Claude,
@@ -58,33 +65,17 @@ impl Provider {
         }
     }
 
-    pub fn five_hour(self, data: &Value, now: DateTime<Utc>) -> Result<Window, &'static str> {
+    pub fn additional_windows(self, data: &Value, now: DateTime<Utc>) -> AdditionalWindows {
         match self {
-            Provider::Claude => {
-                let w = data.get("five_hour").ok_or("no 5-hour window")?;
-                let used = number(w.get("utilization")).ok_or("no usage")?;
-                let reset = parse_iso(w.get("resets_at").ok_or("no reset")?)?;
-                valid_window(used, reset, now, 18000)
-            }
-            Provider::Codex => {
-                let limits = first(
-                    data,
-                    &["rate_limit", "rate_limits", "rateLimit", "rateLimits"],
-                )
-                .ok_or("no limits")?;
-                for keys in [
-                    ["primary_window", "primaryWindow", "primary"],
-                    ["secondary_window", "secondaryWindow", "secondary"],
-                ] {
-                    if let Some((length, w)) =
-                        first(limits, &keys).and_then(|w| codex_window(w, now))
-                        && (length - 18000.).abs() < 1.
-                    {
-                        return valid_window(w.used_percent, w.resets_at, now, 18000);
-                    }
-                }
-                Err("no 5-hour window")
-            }
+            Self::Claude => AdditionalWindows {
+                five_hour: claude_window(data, "five_hour", "session", None, now),
+                opus: claude_window(data, "seven_day_opus", "weekly_scoped", Some("Opus"), now),
+                fable: claude_window(data, "seven_day_fable", "weekly_scoped", Some("Fable"), now),
+            },
+            Self::Codex => AdditionalWindows {
+                five_hour: codex_five_hour(data, now).ok(),
+                ..Default::default()
+            },
         }
     }
 
@@ -94,6 +85,25 @@ impl Provider {
             Provider::Codex => codex_weekly(data, now),
         }
     }
+}
+
+fn codex_five_hour(data: &Value, now: DateTime<Utc>) -> Result<Window, &'static str> {
+    let limits = first(
+        data,
+        &["rate_limit", "rate_limits", "rateLimit", "rateLimits"],
+    )
+    .ok_or("no limits")?;
+    for keys in [
+        ["primary_window", "primaryWindow", "primary"],
+        ["secondary_window", "secondaryWindow", "secondary"],
+    ] {
+        if let Some((length, w)) = first(limits, &keys).and_then(|w| codex_window(w, now))
+            && (length - 18000.).abs() < 1.
+        {
+            return valid_window(w.used_percent, w.resets_at, now, 18000);
+        }
+    }
+    Err("no 5-hour window")
 }
 
 fn number(value: Option<&Value>) -> Option<f64> {
@@ -118,22 +128,47 @@ fn parse_iso(value: &Value) -> Result<DateTime<Utc>, &'static str> {
         .ok_or("bad weekly reset")
 }
 
-pub fn claude_weekly(data: &Value, now: DateTime<Utc>) -> Result<Window, &'static str> {
-    let window = data
-        .get("seven_day")
-        .filter(|w| w.is_object())
-        .ok_or("no weekly window")?;
-    let used = number(window.get("utilization")).ok_or("no weekly usage")?;
-    let resets_at = match window.get("resets_at") {
-        Some(reset) if !reset.is_null() && reset.as_str() != Some("") => parse_iso(reset)?,
-        _ => return Err("weekly reset unknown"),
+fn claude_window(
+    data: &Value,
+    field: &str,
+    kind: &str,
+    model: Option<&str>,
+    now: DateTime<Utc>,
+) -> Option<Window> {
+    let duration = if kind == "session" {
+        18000
+    } else {
+        WEEK_SECONDS
     };
-    let locked = window
-        .get("locked_reason")
-        .is_some_and(|reason| !reason.is_null());
-    let mut window = valid_window(used, resets_at, now, WEEK_SECONDS)?;
-    window.exhausted |= locked;
-    Ok(window)
+    let parse = |entry: &Value, percent: Option<f64>| {
+        let reset = parse_iso(entry.get("resets_at")?).ok()?;
+        let mut window = valid_window(percent?, reset, now, duration).ok()?;
+        window.exhausted |= !entry["locked_reason"].is_null();
+        Some(window)
+    };
+    let direct = &data[field];
+    parse(direct, direct["utilization"].as_f64()).or_else(|| {
+        data["limits"].as_array()?.iter().find_map(|entry| {
+            let scope = &entry["scope"];
+            if entry["kind"] != kind || !scope["surface"].is_null() {
+                return None;
+            }
+            match model {
+                Some(name)
+                    if entry["group"] == "weekly"
+                        && scope["model"]["display_name"]
+                            .as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(name)) => {}
+                None if scope["model"].is_null() => {}
+                _ => return None,
+            }
+            parse(entry, number(first(entry, &["percent_precise", "percent"])))
+        })
+    })
+}
+
+pub fn claude_weekly(data: &Value, now: DateTime<Utc>) -> Result<Window, &'static str> {
+    claude_window(data, "seven_day", "weekly_all", None, now).ok_or("no weekly window")
 }
 
 fn codex_window(window: &Value, now: DateTime<Utc>) -> Option<(f64, Window)> {
@@ -147,8 +182,12 @@ fn codex_window(window: &Value, now: DateTime<Utc>) -> Option<(f64, Window)> {
     let reset_at = number(first(window, &["reset_at", "resetAt"]));
     let reset_after = number(first(window, &["reset_after_seconds", "resetAfterSeconds"]));
     let resets_at = match (reset_at, reset_after) {
-        (Some(at), _) if at > 0.0 => Utc.timestamp_opt(at as i64, 0).single()?,
-        (_, Some(after)) if after >= 0.0 => now + Duration::milliseconds((after * 1000.0) as i64),
+        (Some(at), _) if at > 0.0 => Utc
+            .timestamp_millis_opt((at * 1000.).round() as i64)
+            .single()?,
+        (_, Some(after)) if (0.0..=WEEK_SECONDS as f64).contains(&after) => {
+            now + Duration::milliseconds((after * 1000.0).round() as i64)
+        }
         _ => return None,
     };
     let (used, length) = (used?, length?);
@@ -385,6 +424,44 @@ mod tests {
         );
         assert!(claude_weekly(&json!({"seven_day": {"utilization": true}}), now()).is_err());
         assert!(claude_weekly(&json!({}), now()).is_err());
+    }
+
+    #[test]
+    fn scoped_windows_are_independent_and_use_provider_resets_even_when_inactive() {
+        let reset = now() + Duration::minutes(83) + Duration::milliseconds(540);
+        let mut body = json!({"five_hour":null,"seven_day":null,"seven_day_opus":null,"limits":[
+            {"kind":"session","percent":28,"percent_precise":27.8,"resets_at":reset.to_rfc3339()},
+            {"kind":"weekly_all","percent":45,"resets_at":reset.to_rfc3339()},
+            {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"id":null,"display_name":"Fable"},"surface":null},"is_active":false,"percent":51,"percent_precise":51.2,"resets_at":reset.to_rfc3339()},
+            {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"display_name":"Opus extra"}},"percent":1,"resets_at":reset.to_rfc3339()},
+            {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"display_name":"Opus"},"surface":"web"},"percent":2,"resets_at":reset.to_rfc3339()}
+        ]});
+        let provider = Provider::Claude;
+        let extra = provider.additional_windows(&body, now());
+        assert_eq!(extra.opus, None);
+        assert_eq!(extra.fable.unwrap().used_percent, 51.2);
+        assert_eq!(extra.fable.unwrap().resets_at, reset);
+        assert_eq!(extra.five_hour.unwrap().used_percent, 27.8);
+        assert_eq!(provider.weekly(&body, now()).unwrap().used_percent, 45.);
+        assert_eq!(
+            provider.additional_windows(&body, reset),
+            AdditionalWindows::default()
+        );
+        body["seven_day_opus"] = json!({"utilization":90.5,"resets_at":reset.to_rfc3339()});
+        body["limits"] = Value::Null;
+        let extra = provider.additional_windows(&body, now());
+        assert_eq!(extra.opus.unwrap().used_percent, 90.5);
+        assert!(extra.five_hour.is_none() && extra.fable.is_none());
+        assert!(provider.weekly(&body, now()).is_err());
+        body["seven_day_opus"] = json!({"utilization":90.5,"resets_at":null});
+        assert_eq!(
+            provider.additional_windows(&body, now()),
+            AdditionalWindows::default()
+        );
+        assert_eq!(
+            Provider::Codex.additional_windows(&body, now()),
+            AdditionalWindows::default()
+        );
     }
 
     #[test]

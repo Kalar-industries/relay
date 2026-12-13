@@ -80,6 +80,35 @@ impl Entry<'_> {
         }
     }
 
+    fn quotas(&self, now: DateTime<Utc>) -> Vec<String> {
+        let Self::OAuth(a) = self else {
+            return vec!["No provider quota".into()];
+        };
+        if self.disabled() || self.provider().is_none() {
+            return vec!["Quota unavailable".into()];
+        }
+        let week = a
+            .health
+            .usage
+            .as_ref()
+            .map(|u| (u.used_percent, u.resets_at));
+        let extra = a.additional;
+        let mut items = vec![
+            quota_text("Weekly", week, now),
+            quota_text(
+                "5h",
+                extra.five_hour.map(|w| (w.used_percent, w.resets_at)),
+                now,
+            ),
+        ];
+        for (name, window) in [("Opus", extra.opus), ("Fable", extra.fable)] {
+            if let Some(w) = window {
+                items.push(quota_text(name, Some((w.used_percent, w.resets_at)), now));
+            }
+        }
+        items
+    }
+
     fn timer<'a>(&self, state: &'a Snapshot, now: DateTime<Utc>) -> Option<&'a Cooldown> {
         if !state.running || !state.activity.fresh(now) {
             return None;
@@ -138,6 +167,34 @@ impl Entry<'_> {
             Entry::Api(_) => ("Enabled".into(), Tone::Good),
         }
     }
+}
+
+fn quota_text(name: &str, window: Option<(f64, DateTime<Utc>)>, now: DateTime<Utc>) -> String {
+    let Some((used, reset)) = window.filter(|(_, reset)| *reset > now) else {
+        return format!("{name} unknown");
+    };
+    let minutes = (reset - now).num_minutes();
+    let left = 100. - used;
+    let remaining = if left > 0. && left < 0.1 {
+        "<0.1".into()
+    } else if left > 99.9 && left < 100. {
+        ">99.9".into()
+    } else {
+        format!("{left:.1}").trim_end_matches(".0").to_owned()
+    };
+    let countdown = if minutes == 0 {
+        "<1m".to_owned()
+    } else if minutes < 1440 {
+        format!("{}h:{:02}m", minutes / 60, minutes % 60)
+    } else {
+        format!(
+            "{}d:{:02}h:{:02}m",
+            minutes / 1440,
+            minutes / 60 % 24,
+            minutes % 60
+        )
+    };
+    format!("{name} {remaining}% left · {countdown}")
 }
 
 pub fn provider_title(name: &str) -> String {
@@ -432,7 +489,8 @@ impl Relay {
             .py(px(12.))
             .gap(px(7.))
             .child(row().child(details).child(switch))
-            .child(self.request_strip(&indices))
+            .child(row().flex_wrap().gap(px(10.)).child(self.request_strip(&indices).flex_1().min_w(px(185.)))
+                .children(entry.quotas(now).into_iter().map(|text| label(text,11.,MUTED).whitespace_nowrap().flex_shrink_0())))
             .when_some(
                 match entry {
                     Entry::Api(g) => g.disabled,
@@ -641,10 +699,10 @@ impl Relay {
 
     fn oauth_row(&self, entry: &Entry, a: &Account, cx: &Context<Self>) -> Div {
         let usage = a.health.usage.as_ref();
-        let sub = match (entry.provider(), usage) {
-            (Some(_), Some(u)) => format!("{:.0}% used", u.used_percent),
-            (Some(_), None) => String::new(),
-            (None, _) => provider_title(&a.provider),
+        let sub = if entry.provider().is_none() {
+            provider_title(&a.provider)
+        } else {
+            String::new()
         };
         let open = self.expanded.contains(&entry.key());
         let editable =
@@ -1020,6 +1078,32 @@ mod tests {
         drop(commands);
         handle.join().unwrap();
         state
+    }
+
+    #[test]
+    fn headers_use_remaining_quota_and_expire_each_window_at_its_own_reset() {
+        let now = Utc::now();
+        let reset = now + Duration::days(5) + Duration::hours(4) + Duration::minutes(1);
+        assert_eq!(
+            super::quota_text("Fable", Some((18.25, reset)), now),
+            "Fable 81.8% left · 5d:04h:01m"
+        );
+        assert_eq!(
+            super::quota_text("Weekly", Some((10., reset)), reset),
+            "Weekly unknown"
+        );
+        assert_eq!(
+            super::quota_text("5h", Some((100., reset)), reset - Duration::seconds(30)),
+            "5h 0% left · <1m"
+        );
+        let state = demo();
+        let entries = state.entries();
+        let week = entries[0].quotas(now + Duration::hours(4));
+        assert!(week[0].starts_with("Weekly 58% left"));
+        assert_eq!(week[1], "5h unknown");
+        assert!(week[2].starts_with("Opus 37% left"));
+        assert!(week[3].starts_with("Fable 88% left"));
+        assert_eq!(entries[7].quotas(now), ["No provider quota"]);
     }
 
     #[test]

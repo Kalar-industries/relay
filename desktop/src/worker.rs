@@ -133,7 +133,7 @@ pub struct Edited {
 pub struct Account {
     pub index: String,
     pub identity: String,
-    pub five_hour: Option<Window>,
+    pub additional: priority::AdditionalWindows,
     pub checked_at: Option<DateTime<Utc>>,
     pub name: String,
     pub label: String,
@@ -153,7 +153,7 @@ impl Account {
         Account {
             index: file.auth_index.clone().unwrap_or_default(),
             identity: String::new(),
-            five_hour: None,
+            additional: Default::default(),
             checked_at: probe.map(|_| now),
             name: file.name.clone(),
             label: file.label.clone(),
@@ -605,23 +605,23 @@ impl Worker {
             .map_err(|e| self.api_failed("Accounts", e))?;
         let now = Utc::now();
         let mut usage: HashMap<String, Result<Window, ProbeError>> = HashMap::new();
-        let mut short_windows = HashMap::new();
+        let mut extra_windows = HashMap::new();
         let mut credits = HashMap::new();
         for account in files.iter().filter(|f| !f.disabled) {
             let Some(provider) = Provider::parse(&account.provider) else {
                 continue;
             };
             let Some(status) = self
-                .wait_for_check(probe(api, provider, account, now, &mut credits))
+                .wait_for_check(probe(api, provider, account, &mut credits))
                 .await
             else {
                 return Ok(("Stopping".into(), false));
             };
             match status {
                 Err(code) => return Err(self.api_failed("Usage", ApiError::Rejected(code))),
-                Ok((result, short)) => {
+                Ok((result, extra)) => {
                     usage.insert(account.name.clone(), result);
-                    short_windows.insert(account.name.clone(), short);
+                    extra_windows.insert(account.name.clone(), extra);
                 }
             }
         }
@@ -692,7 +692,11 @@ impl Worker {
             .iter()
             .map(|f| {
                 let mut a = Account::view(f, usage.get(&f.name), now);
-                a.five_hour = short_windows.get(&f.name).copied().flatten();
+                if let Some(quota) = extra_windows.remove(&f.name).flatten() {
+                    a.identity = quota.identity;
+                    a.additional = quota.windows;
+                    a.checked_at = Some(quota.at);
+                }
                 a
             })
             .collect();
@@ -934,13 +938,18 @@ async fn wait_child(server: &mut Option<Server>) -> Option<std::process::ExitSta
     }
 }
 
+struct CheckedQuota {
+    identity: String,
+    windows: priority::AdditionalWindows,
+    at: DateTime<Utc>,
+}
+
 async fn probe(
     api: &Api,
     provider: Provider,
     account: &AuthFile,
-    now: DateTime<Utc>,
     credits: &mut HashMap<String, Credits>,
-) -> Result<(Result<Window, ProbeError>, Option<Window>), u16> {
+) -> Result<(Result<Window, ProbeError>, Option<CheckedQuota>), u16> {
     let Some(index) = account.auth_index.as_deref() else {
         return Ok((Err(ProbeError::NoAuthIndex), None));
     };
@@ -963,11 +972,16 @@ async fn probe(
     if let Ok(value) = serde_json::from_value(reply["resets"].clone()) {
         credits.insert(index.to_owned(), value);
     }
+    let now = Utc::now();
     Ok((
         provider
             .weekly(&reply["body"], now)
             .map_err(|_| ProbeError::Unrecognized),
-        provider.five_hour(&reply["body"], now).ok(),
+        reply["identity"].as_str().map(|id| CheckedQuota {
+            identity: id.to_owned(),
+            windows: provider.additional_windows(&reply["body"], now),
+            at: now,
+        }),
     ))
 }
 

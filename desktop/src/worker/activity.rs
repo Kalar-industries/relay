@@ -459,7 +459,7 @@ impl Worker {
             {
                 if !a.identity.is_empty() && a.identity != i.identity {
                     a.checked_at = None;
-                    a.five_hour = None;
+                    a.additional = Default::default();
                     a.health.usage = None;
                     a.health.quota = health::Check::Unknown(health::Unknown::NotChecked);
                     a.health.auth = health::Check::Unknown(health::Unknown::NotChecked);
@@ -571,7 +571,7 @@ impl Worker {
                             }) {
                                 next.identity = old.identity.clone();
                                 next.health = old.health.clone();
-                                next.five_hour = old.five_hour;
+                                next.additional = old.additional;
                                 next.checked_at = old.checked_at;
                             }
                             next
@@ -653,7 +653,7 @@ impl Worker {
                         {
                             let now = Utc::now();
                             a.health.auth = health::Check::Ok;
-                            a.five_hour = provider.five_hour(&v["body"], now).ok();
+                            a.additional = provider.additional_windows(&v["body"], now);
                             a.checked_at = Some(now);
                             if let Ok(w) = provider.weekly(&v["body"], now) {
                                 a.health.usage = Some(health::Usage {
@@ -688,7 +688,7 @@ impl Worker {
                     .find(|a| a.index == account.auth_index)
             {
                 a.health.usage = None;
-                a.five_hour = None;
+                a.additional = Default::default();
                 a.checked_at = Some(Utc::now());
                 a.health.quota = health::Check::Unknown(health::Unknown::Unreachable);
                 if note.contains("HTTP 401") || note.contains("HTTP 403") {
