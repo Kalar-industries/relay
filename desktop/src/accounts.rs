@@ -279,7 +279,7 @@ impl Relay {
                             move |v, _, cx| v.select_filter(filter, cx),
                             cx,
                         )
-                        .px(px(8.))
+                        .px(px(6.))
                     })),
             )
             .when_some(self.state.config_error.clone(), |d, error| {
@@ -451,7 +451,7 @@ impl Relay {
                     row()
                         .child(
                             label(
-                                "API settings are locked while running. Stop the proxy to edit.",
+                                "Stop the proxy to edit API keys. Live config changes block requests.",
                                 12.,
                                 MUTED,
                             )
@@ -470,7 +470,8 @@ impl Relay {
             (None, _) => provider_title(&a.provider),
         };
         let open = self.expanded.contains(&entry.key());
-        let manual = self.state.running && !self.state.busy && !self.state.automatic;
+        let editable =
+            self.state.running && !self.state.busy && a.availability == Availability::Enabled;
         let priority = a.priority;
         stack()
             .border_t_1()
@@ -510,56 +511,51 @@ impl Relay {
                                 label(short_time(u.resets_at), 13., INK),
                             ))
                         })
-                        .child(fact(
-                            "Priority",
-                            row()
-                                .child(button(
-                                    "down",
-                                    "−",
-                                    "",
-                                    manual
-                                        && a.availability == Availability::Enabled
-                                        && priority.checked_sub(1).is_some(),
-                                    {
-                                        let name = a.name.clone();
-                                        move |v, _, cx| {
-                                            v.send(
-                                                Command::SetPriority(
-                                                    name.clone(),
-                                                    priority.saturating_sub(1),
-                                                ),
-                                                cx,
-                                            )
-                                        }
-                                    },
-                                    cx,
-                                ))
-                                .child(bold(priority.to_string(), 14., INK))
-                                .child(button(
-                                    "up",
-                                    "+",
-                                    "",
-                                    manual
-                                        && a.availability == Availability::Enabled
-                                        && priority.checked_add(1).is_some(),
-                                    {
-                                        let name = a.name.clone();
-                                        move |v, _, cx| {
-                                            v.send(
-                                                Command::SetPriority(
-                                                    name.clone(),
-                                                    priority.saturating_add(1),
-                                                ),
-                                                cx,
-                                            )
-                                        }
-                                    },
-                                    cx,
-                                ))
-                                .when(self.state.automatic, |d| {
-                                    d.child(label("Automatic priority sets this.", 12., MUTED))
-                                }),
-                        ))
+                        .when(!self.state.automatic, |d| {
+                            d.child(fact(
+                                "Priority",
+                                row()
+                                    .child(button(
+                                        "down",
+                                        "−",
+                                        "",
+                                        editable && priority.checked_sub(1).is_some(),
+                                        {
+                                            let name = a.name.clone();
+                                            move |v, _, cx| {
+                                                v.send(
+                                                    Command::SetPriority(
+                                                        name.clone(),
+                                                        priority.saturating_sub(1),
+                                                    ),
+                                                    cx,
+                                                )
+                                            }
+                                        },
+                                        cx,
+                                    ))
+                                    .child(bold(priority.to_string(), 14., INK))
+                                    .child(button(
+                                        "up",
+                                        "+",
+                                        "",
+                                        editable && priority.checked_add(1).is_some(),
+                                        {
+                                            let name = a.name.clone();
+                                            move |v, _, cx| {
+                                                v.send(
+                                                    Command::SetPriority(
+                                                        name.clone(),
+                                                        priority.saturating_add(1),
+                                                    ),
+                                                    cx,
+                                                )
+                                            }
+                                        },
+                                        cx,
+                                    )),
+                            ))
+                        })
                         .child(fact("Account file", label(a.name.clone(), 12., MUTED)))
                         .child(self.request_detail(&a.index,cx))
                         .child(self.oauth_controls(a,cx)),

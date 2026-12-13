@@ -409,7 +409,7 @@ impl Relay {
                 row()
                     .flex_wrap()
                     .p(px(18.))
-                    .child(bold("CLIProxyAPI SDK", 16., INK))
+                    .child(bold("Proxy core", 16., INK))
                     .child(label(version.to_owned(), 13., MUTED))
                     .child(div().flex_1())
                     .child(button(
