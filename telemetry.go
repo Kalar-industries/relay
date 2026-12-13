@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,7 @@ const historyLimit = 4096
 const historyAge = time.Hour
 
 type requestSample struct {
+	Client string    `json:"client"`
 	Index  string    `json:"auth_index"`
 	At     time.Time `json:"at"`
 	Failed bool      `json:"failed"`
@@ -27,10 +29,55 @@ type requestSample struct {
 
 type requestHistory struct {
 	mu       sync.Mutex
+	clients  map[string]string
+	traces   [historyLimit]string
+	cursor   int
 	started  time.Time
 	samples  []requestSample
 	resolve  func(string, string) string
 	bindings func() []safeAccount
+}
+
+func clientFamily(r *http.Request) string {
+	agent, _, _ := strings.Cut(r.UserAgent(), "/")
+	switch strings.ToLower(agent) {
+	case "codex_cli_rs", "codex-cli", "codex_vscode":
+		return "Codex"
+	case "claude-cli", "claude-code":
+		return "Claude Code"
+	case "opencode":
+		return "OpenCode"
+	case "curl":
+		return "curl"
+	}
+	switch r.URL.Path {
+	case "/v1/chat/completions":
+		return "Chat Completions"
+	case "/v1/messages", "/v1/messages/count_tokens":
+		return "Messages"
+	case "/v1/responses":
+		return "Responses"
+	}
+	return "Unknown"
+}
+
+// Usage callbacks run after Gin may have recycled the request. Join on the
+// SDK-generated trace ID and retain only a fixed family label.
+func (h *requestHistory) captureClient(c *gin.Context) {
+	id := c.GetString("__request_id__")
+	if id == "" || policy[route{c.Request.Method, c.Request.URL.Path}] != clientAccess {
+		return
+	}
+	family := clientFamily(c.Request)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.clients == nil {
+		h.clients = make(map[string]string)
+	}
+	delete(h.clients, h.traces[h.cursor])
+	h.traces[h.cursor] = id
+	h.cursor = (h.cursor + 1) % len(h.traces)
+	h.clients[id] = family
 }
 
 func (h *requestHistory) HandleUsage(_ context.Context, r usage.Record) {
@@ -49,7 +96,11 @@ func (h *requestHistory) HandleUsage(_ context.Context, r usage.Record) {
 		copy(h.samples, h.samples[1:])
 		h.samples = h.samples[:historyLimit-1]
 	}
-	h.samples = append(h.samples, requestSample{index, at, r.Failed, tokens, safeModel(r.Model)})
+	client := h.clients[r.TraceID]
+	if client == "" {
+		client = "Unknown"
+	}
+	h.samples = append(h.samples, requestSample{Client: client, Index: index, At: at, Failed: r.Failed, Tokens: tokens, Model: safeModel(r.Model)})
 }
 
 func (h *requestHistory) serve(c *gin.Context) {

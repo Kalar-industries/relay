@@ -54,6 +54,7 @@ func installFeatures(engine *gin.Engine, snap *snapshot, manager *auth.Manager, 
 		return ""
 	}
 	history.bindings = func() []safeAccount {
+		now := time.Now()
 		out := make([]safeAccount, 0)
 		for _, a := range manager.List() {
 			item := safeAccount{Index: a.Index, Identity: binding(a), Provider: a.Provider, Disabled: a.Disabled, ConfigIndex: -1, KeyIndex: -1}
@@ -83,6 +84,10 @@ func installFeatures(engine *gin.Engine, snap *snapshot, manager *auth.Manager, 
 			}
 			for _, model := range cliproxy.GlobalModelRegistry().GetModelsForClient(a.ID) {
 				item.Models = append(item.Models, model.ID)
+			}
+			item.Cooldowns = auth.CooldownSnapshotForAuth(a, now)
+			for i := range item.Cooldowns {
+				item.Cooldowns[i].ModelKey = safeModel(item.Cooldowns[i].ModelKey)
 			}
 			out = append(out, item)
 		}
@@ -286,6 +291,28 @@ func (f *featureAPI) account(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if in.Action == "clear-local" {
+		if in.Identity == "" || in.Confirm != "clear-local:"+a.Index {
+			c.AbortWithStatus(http.StatusBadRequest)
+			return
+		}
+		current, found := f.manager.GetByID(a.ID)
+		if !found || binding(current) != in.Identity || len(auth.CooldownSnapshotForAuth(current, time.Now())) == 0 {
+			c.AbortWithStatus(http.StatusConflict)
+			return
+		}
+		updated, _, err := f.manager.ResetQuota(c.Request.Context(), a.ID)
+		if err != nil {
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return
+		}
+		if updated == nil || binding(updated) != in.Identity {
+			c.AbortWithStatus(http.StatusConflict)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+		return
+	}
 	if a.FileName == "" || a.Attributes["api_key"] != "" || in.Identity == "" {
 		c.AbortWithStatus(400)
 		return
@@ -359,14 +386,15 @@ func (f *featureAPI) latest(ctx context.Context) (releaseInfo, error) {
 }
 
 type safeAccount struct {
-	Models      []string `json:"models"`
-	Index       string   `json:"auth_index"`
-	Identity    string   `json:"identity"`
-	Name        string   `json:"name"`
-	Provider    string   `json:"provider"`
-	Disabled    bool     `json:"disabled"`
-	ConfigIndex int      `json:"config_index"`
-	KeyIndex    int      `json:"key_index"`
+	Cooldowns   []auth.CooldownView `json:"cooldowns"`
+	Models      []string            `json:"models"`
+	Index       string              `json:"auth_index"`
+	Identity    string              `json:"identity"`
+	Name        string              `json:"name"`
+	Provider    string              `json:"provider"`
+	Disabled    bool                `json:"disabled"`
+	ConfigIndex int                 `json:"config_index"`
+	KeyIndex    int                 `json:"key_index"`
 }
 
 var blockedNetworks = []netip.Prefix{

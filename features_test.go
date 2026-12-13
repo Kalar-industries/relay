@@ -279,3 +279,21 @@ func TestHubOnlyAllowsProviderUsageReads(t *testing.T) {
 		t.Fatal(calls)
 	}
 }
+
+func TestClientFamilyDoesNotEchoRequestData(t *testing.T) {
+	for agent, want := range map[string]string{
+		"claude-cli/1.0 private": "Claude Code",
+		"codex_cli_rs/2.0":       "Codex",
+		"private-codex/secret":   "Responses",
+		"unrecognized":           "Responses",
+	} {
+		r := httptest.NewRequest("POST", "/v1/responses", nil)
+		r.Header.Set("User-Agent", agent)
+		if clientFamily(r) != want {
+			t.Errorf("expected %s", want)
+		}
+	}
+	if clientFamily(httptest.NewRequest("POST", "/other", nil)) != "Unknown" {
+		t.Fatal("unknown path")
+	}
+}

@@ -233,10 +233,24 @@ with tempfile.TemporaryDirectory(prefix="private-proxy-check-") as temporary:
             time.sleep(0.1)
         assert status == 200 and len(activity["samples"]) >= 5, activity
         assert any(sample["failed"] for sample in activity["samples"])
+        assert {s["client"] for s in activity["samples"]} == {"Chat Completions", "Messages", "Responses"}
+        cooling = [a for a in activity["accounts"] if a["cooldowns"]]
+        assert len(cooling) == 1
+        blocked = cooling[0]
+        assert any(c["scope"] == "model" and c["model_key"] == "fixture-model" for c in blocked["cooldowns"])
         assert any(sample["tokens"] == 2 for sample in activity["samples"])
         indexes = {account["auth_index"] for account in activity["accounts"]}
         assert all(sample["auth_index"] in indexes for sample in activity["samples"])
         assert b"fixture-high" not in body and b"fixture-low" not in body
+        clear = {"action": "clear-local", "auth_index": blocked["auth_index"], "identity": blocked["identity"]}
+        before = list(calls)
+        assert request("/relay/account", client_key, clear)[0] == 401
+        assert request("/relay/account", management_key, clear)[0] == 400
+        clear["confirm"] = "clear-local:" + blocked["auth_index"]
+        assert request("/relay/account", management_key, dict(clear, identity="stale"))[0] == 409
+        assert request("/relay/account", management_key, clear)[0] == 200
+        assert all(a["cooldowns"] == [] for a in json.loads(request("/relay/requests", management_key)[1])["accounts"])
+        assert before == calls and not health_calls
         assert request("/relay/requests", client_key)[0] == 401
         assert request("/v0/management/api-call", management_key, {"url": "http://127.0.0.1"})[0] == 404
         assert json.loads(request("/relay/version", management_key)[1])["sdk_version"].startswith("v8.")

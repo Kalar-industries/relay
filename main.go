@@ -126,7 +126,7 @@ func run(path string, local bool, lifetime io.Reader) error {
 	routes := api.WithRouterConfigurator(func(engine *gin.Engine, base *handlers.BaseAPIHandler, _ *config.Config) {
 		installFeatures(engine, snap, base.AuthManager, history)
 	})
-	service, err := cliproxy.NewBuilder().WithConfig(snap.cfg).WithConfigPath(runtimePath).WithServerOptions(option, routes).Build()
+	service, err := cliproxy.NewBuilder().WithConfig(snap.cfg).WithConfigPath(runtimePath).WithServerOptions(option, routes, api.WithMiddleware(history.captureClient)).Build()
 	if err != nil {
 		return err
 	}
