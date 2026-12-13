@@ -512,8 +512,12 @@ impl Relay {
             .py(px(12.))
             .gap(px(7.))
             .child(row().child(details).child(switch))
-            .child(row().flex_wrap().gap(px(10.)).child(self.request_strip(&indices).flex_1().min_w(px(185.)))
-                .children(entry.quotas(now).into_iter().map(|text| label(text,11.,MUTED).whitespace_nowrap().flex_shrink_0())))
+            .child(self.request_strip(&indices))
+            .child(row().flex_wrap().gap(px(16.)).children(
+                entry.quotas(now).into_iter().map(|text| {
+                    label(text, 12., MUTED).whitespace_nowrap().flex_shrink_0()
+                })
+            ))
             .when_some(
                 match entry {
                     Entry::Api(g) => g.disabled,
