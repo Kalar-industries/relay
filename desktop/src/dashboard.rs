@@ -135,7 +135,7 @@ impl Relay {
             }
             Some(summary)
         });
-        let api = state.providers.iter().filter(|g| g.enabled).count();
+        let api = state.providers.iter().filter(|g| g.enabled()).count();
         let recent_key = state.activity.samples.iter().rev().find(|s| {
             state
                 .activity

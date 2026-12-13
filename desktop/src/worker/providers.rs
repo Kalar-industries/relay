@@ -333,8 +333,51 @@ pub fn display_name(slot: GroupSlot, group: &Value) -> String {
     }
 }
 
-pub fn is_enabled(slot: GroupSlot, group: &Value) -> bool {
-    slot.place == Place::Active && group.get("disabled") != Some(&Value::Bool(true))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisabledReason {
+    Parked,
+    Flag,
+    AllExcluded { can_enable: bool },
+}
+
+pub fn wildcard(value: &Value) -> bool {
+    value.as_str().is_some_and(|p| p.trim() == "*")
+}
+
+fn has_wildcard(list: &Value) -> bool {
+    list.as_array()
+        .is_some_and(|patterns| patterns.iter().any(wildcard))
+}
+
+fn all_excluded(group: &Value, key: &Value) -> bool {
+    // The SDK inherits a missing or null list. An empty list overrides the group.
+    key.get("excluded-models")
+        .filter(|v| !v.is_null())
+        .or_else(|| group.get("excluded-models"))
+        .is_some_and(has_wildcard)
+}
+
+pub fn disabled_reason(slot: GroupSlot, group: &Value) -> Option<DisabledReason> {
+    if slot.place == Place::Parked {
+        return Some(DisabledReason::Parked);
+    }
+    if group["disabled"] == true {
+        return Some(DisabledReason::Flag);
+    }
+    if slot.kind != Kind::Claude {
+        return None;
+    }
+    let keys = group["keys"].as_array()?;
+    if keys.is_empty() || !keys.iter().all(|k| all_excluded(group, k)) {
+        return None;
+    }
+    let can_enable = keys.len() == 1
+        && !has_wildcard(&group["excluded-models"])
+        && [group, &keys[0]].iter().all(|v| {
+            v.get("relay-model-exclusion-base").is_none()
+                && v.get("relay-disabled-models").is_none()
+        });
+    Some(DisabledReason::AllExcluded { can_enable })
 }
 
 pub fn keys_of(doc: &Value) -> Vec<(KeySlot, Secret, bool)> {
@@ -397,6 +440,7 @@ pub struct KeyView {
     pub id: String,
     pub masked: String,
     pub ignored_flag: bool,
+    pub all_excluded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -406,13 +450,19 @@ pub struct ProviderGroup {
     pub name: String,
     pub custom_name: String,
     pub endpoint: Endpoint,
-    pub enabled: bool,
+    pub disabled: Option<DisabledReason>,
     pub keys: Vec<KeyView>,
     pub models: Vec<Alias>,
     pub disabled_models: Vec<String>,
     pub excluded_models: Vec<String>,
     pub headers: usize,
     pub issue: Option<GroupIssue>,
+}
+
+impl ProviderGroup {
+    pub fn enabled(&self) -> bool {
+        self.disabled.is_none()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -449,6 +499,9 @@ pub enum Edit {
     SaveGroup {
         group: Option<String>,
         draft: GroupDraft,
+    },
+    EnableExcluded {
+        group: String,
     },
     SetEnabled {
         group: String,
@@ -670,7 +723,7 @@ impl Catalog {
                 name: display_name(slot, group),
                 custom_name: custom_name(group).to_string(),
                 endpoint: endpoint_of(slot.kind, group),
-                enabled: is_enabled(slot, group),
+                disabled: disabled_reason(slot, group),
                 keys: keys
                     .iter()
                     .filter(|(key, _, _)| key.group == slot)
@@ -678,6 +731,8 @@ impl Catalog {
                         id: self.keys.id_of(&(*key, secret.clone())).to_string(),
                         masked: secret.masked(),
                         ignored_flag: *flagged && slot.kind == Kind::Claude,
+                        all_excluded: slot.kind == Kind::Claude
+                            && all_excluded(group, &group["keys"][key.index]),
                     })
                     .collect(),
                 models: aliases_in(group.get("models")),
@@ -803,13 +858,27 @@ mod tests {
     }
 
     #[test]
+    fn explicit_wildcard_disables_claude_even_without_a_disabled_flag() {
+        let mut catalog = Catalog::default();
+        catalog
+            .load(&json!({"api-keys":{"claude":[
+                {"keys":[{"api-key":CLAUDE_A,"excluded-models":["*", "old-model"]}]},
+                {"keys":[{"api-key":CLAUDE_B}]}
+            ]}}))
+            .unwrap();
+        let groups = catalog.providers();
+        assert!(!groups[0].enabled());
+        assert!(groups[1].enabled());
+    }
+
+    #[test]
     fn catalog_lists_groups_keys_and_parked_claude() {
         let mut catalog = Catalog::default();
         catalog.load(&fixture()).unwrap();
         let groups = catalog.providers();
         let summary: Vec<(&str, Kind, bool, usize, Option<GroupIssue>)> = groups
             .iter()
-            .map(|g| (g.name.as_str(), g.kind, g.enabled, g.keys.len(), g.issue))
+            .map(|g| (g.name.as_str(), g.kind, g.enabled(), g.keys.len(), g.issue))
             .collect();
         assert_eq!(
             summary,

@@ -4,8 +4,8 @@ use serde_json::{Map, Value, json};
 
 use super::priority::Provider;
 use super::providers::{
-    self, API_KEYS, Alias, Catalog, Edit, GroupDraft, GroupSlot, KeyDraft, Kind, PARKED, Place,
-    Secret,
+    self, API_KEYS, Alias, Catalog, DisabledReason, Edit, GroupDraft, GroupSlot, KeyDraft, Kind,
+    PARKED, Place, Secret,
 };
 
 const MAX_NAME: usize = 64;
@@ -132,6 +132,7 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
             group: Some(id),
             draft,
         } => edit_group(&mut next, catalog, catalog.group(id)?, draft)?,
+        Edit::EnableExcluded { group } => enable_excluded(&mut next, catalog.group(group)?)?,
         Edit::SetEnabled { group, enabled } => {
             set_enabled(&mut next, catalog.group(group)?, *enabled)?
         }
@@ -145,7 +146,9 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
             excluded,
         } => oauth_models(&mut next, *provider, aliases, excluded)?,
     };
-    prune(&mut next);
+    if !matches!(edit, Edit::EnableExcluded { .. }) {
+        prune(&mut next);
+    }
     providers::check_sections(&next)?;
     Ok((next, summary))
 }
@@ -363,7 +366,15 @@ fn edit_group(
     set_or_remove(group, "name", Some(name));
     set_or_remove(group, "base-url", base_url);
     group.insert("keys".into(), Value::Array(keys));
-    let shown = providers::display_name(slot, &Value::Object(group.clone()));
+    let updated = Value::Object(group.clone());
+    if matches!(
+        providers::disabled_reason(slot, &old),
+        Some(DisabledReason::AllExcluded { .. })
+    ) && providers::disabled_reason(slot, &updated).is_none()
+    {
+        return Err("Enable this provider before adding an unrestricted key".into());
+    }
+    let shown = providers::display_name(slot, &updated);
     Ok(if had_headers {
         format!("Saved {shown}. Custom headers were removed because the endpoint domain changed")
     } else {
@@ -371,16 +382,39 @@ fn edit_group(
     })
 }
 
+fn enable_excluded(doc: &mut Value, slot: GroupSlot) -> Result<String, String> {
+    let group = providers::group_at(doc, slot).ok_or(INVALID)?;
+    if providers::disabled_reason(slot, group)
+        != Some(DisabledReason::AllExcluded { can_enable: true })
+    {
+        return Err("Review the model exclusions in the configuration before enabling".into());
+    }
+    let name = providers::display_name(slot, group);
+    providers::check_group(slot.kind, group)
+        .map_err(|issue| format!("Fix {name} before enabling it: {issue}"))?;
+    group_mut(doc, slot)?["keys"][0]["excluded-models"]
+        .as_array_mut()
+        .ok_or(INVALID)?
+        .retain(|p| !providers::wildcard(p));
+    Ok(format!(
+        "Enabled {name}. Removed * from the key’s model exclusions"
+    ))
+}
+
 fn set_enabled(doc: &mut Value, slot: GroupSlot, enabled: bool) -> Result<String, String> {
     let group = providers::group_at(doc, slot)
         .cloned()
         .ok_or("Unknown provider; refresh and try again")?;
     let name = providers::display_name(slot, &group);
-    if providers::is_enabled(slot, &group) == enabled {
+    let disabled = providers::disabled_reason(slot, &group);
+    if disabled.is_none() == enabled {
         return Err(format!(
             "{name} is already {}",
             if enabled { "enabled" } else { "disabled" }
         ));
+    }
+    if matches!(disabled, Some(DisabledReason::AllExcluded { .. })) {
+        return Err("This provider excludes all models".into());
     }
     let mut candidate = group.clone();
     if let Some(fields) = candidate.as_object_mut() {
@@ -993,6 +1027,76 @@ mod tests {
     }
 
     #[test]
+    fn enabling_a_legacy_key_removes_only_its_wildcard_in_place() {
+        let mut doc = fixture();
+        doc[PARKED] = json!({"claude":[{"keys":[{"api-key":"parked"}]}]});
+        doc["oauth"]["excluded-models"]["claude"] = json!([]);
+        doc[API_KEYS]["claude"][0]["keys"] = json!([{
+            "api-key":CLAUDE_A, "prefix":"local", "excluded-models":["*", "old-*"]
+        }]);
+        doc[API_KEYS]["claude"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"keys":[{"api-key":CLAUDE_B}]}));
+        let catalog = loaded(&doc);
+        let group = catalog.providers()[0].id.clone();
+        let switch = Edit::EnableExcluded {
+            group: group.clone(),
+        };
+        let ordinary = Edit::SetEnabled {
+            group: group.clone(),
+            enabled: true,
+        };
+        assert!(apply(&catalog, &doc, &ordinary).is_err());
+        let add_key = Edit::SaveGroup {
+            group: Some(group),
+            draft: draft(
+                Kind::Claude,
+                "Work",
+                "https://api.example.com/v1",
+                vec![new(NEW)],
+            ),
+        };
+        assert!(apply(&catalog, &doc, &add_key).is_err());
+        let (next, _) = apply(&catalog, &doc, &switch).unwrap();
+        doc[API_KEYS]["claude"][0]["keys"][0]["excluded-models"] = json!(["old-*"]);
+        assert_eq!(next, doc);
+        assert!(loaded(&next).providers()[0].enabled());
+        assert!(apply(&loaded(&next), &next, &switch).is_err());
+    }
+
+    #[test]
+    fn inherited_and_multiple_wildcards_are_read_only_and_mixed_groups_park_intact() {
+        let mut doc = fixture();
+        doc[API_KEYS]["claude"][0]["excluded-models"] = json!(["*"]);
+        let catalog = loaded(&doc);
+        let group = &catalog.providers()[0];
+        assert_eq!(
+            group.disabled,
+            Some(DisabledReason::AllExcluded { can_enable: false })
+        );
+        let on = Edit::EnableExcluded {
+            group: group.id.clone(),
+        };
+        assert!(apply(&catalog, &doc, &on).is_err());
+        doc[API_KEYS]["claude"][0]["keys"][1]["excluded-models"] = json!([]);
+        let catalog = loaded(&doc);
+        let group = &catalog.providers()[0];
+        assert!(group.enabled());
+        let off = Edit::SetEnabled {
+            group: group.id.clone(),
+            enabled: false,
+        };
+        let (parked, _) = apply(&catalog, &doc, &off).unwrap();
+        let catalog = loaded(&parked);
+        let on = Edit::SetEnabled {
+            group: catalog.providers()[0].id.clone(),
+            enabled: true,
+        };
+        assert_eq!(apply(&catalog, &parked, &on).unwrap().0, doc);
+    }
+
+    #[test]
     fn claude_disable_moves_group_outside_api_keys_and_back() {
         let doc = fixture();
         let catalog = loaded(&doc);
@@ -1008,7 +1112,7 @@ mod tests {
 
         let catalog = loaded(&parked);
         let parked_id = catalog.providers()[0].id.clone();
-        assert!(!catalog.providers()[0].enabled);
+        assert!(!catalog.providers()[0].enabled());
         let on = Edit::SetEnabled {
             group: parked_id,
             enabled: true,

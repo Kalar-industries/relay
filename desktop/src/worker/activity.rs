@@ -235,11 +235,39 @@ impl Snapshot {
         "Removed or unknown account".into()
     }
 
+    pub(super) fn check_targets(&self, only: Option<&str>) -> (Vec<Identity>, usize) {
+        let mut skipped = 0;
+        let mut disabled = std::collections::HashSet::new();
+        for group in &self.providers {
+            for key in &group.keys {
+                if !group.enabled() || key.all_excluded {
+                    if let Some(index) = self.key_index(&key.id) {
+                        disabled.insert(index);
+                    } else if only.is_none() {
+                        skipped += 1;
+                    }
+                }
+            }
+        }
+        let mut targets = Vec::new();
+        for account in &self.activity.accounts {
+            if only.is_some_and(|index| index != account.auth_index) {
+                continue;
+            }
+            if account.disabled || disabled.contains(&account.auth_index) {
+                skipped += 1;
+            } else {
+                targets.push(account.clone());
+            }
+        }
+        (targets, skipped)
+    }
+
     pub fn key_index(&self, id: &str) -> Option<String> {
         let mut claude_index = 0;
         let mut compat_index = 0;
         for group in &self.providers {
-            if group.kind == super::Kind::Claude && !group.enabled {
+            if group.disabled == Some(super::DisabledReason::Parked) {
                 continue;
             }
             for (key_index, key) in group.keys.iter().enumerate() {
@@ -587,34 +615,11 @@ impl Worker {
             Err(e) => return self.report(e, true),
         };
         self.poll_activity().await;
-        let accounts: Vec<_> = self
-            .snapshot
-            .activity
-            .accounts
-            .iter()
-            .filter(|a| only.as_ref().is_none_or(|i| i == &a.auth_index))
-            .cloned()
-            .collect();
-        let skipped = accounts.iter().filter(|a| a.disabled).count()
-            + if only.is_none() {
-                self.snapshot
-                    .providers
-                    .iter()
-                    .filter(|g| !g.enabled)
-                    .map(|g| {
-                        g.keys
-                            .iter()
-                            .filter(|k| self.snapshot.key_index(&k.id).is_none())
-                            .count()
-                    })
-                    .sum::<usize>()
-            } else {
-                0
-            };
-        let total = accounts.iter().filter(|a| !a.disabled).count();
+        let (accounts, skipped) = self.snapshot.check_targets(only.as_deref());
+        let total = accounts.len();
         let mut done = 0;
         self.busy(&format!("Checking 0/{total} · {skipped} disabled skipped"));
-        for account in accounts.into_iter().filter(|a| !a.disabled) {
+        for account in accounts {
             let Some(result) = self
                 .wait_for_check(api.relay_post(
                     "/relay/probe",
@@ -707,6 +712,50 @@ impl Worker {
 mod tests {
     use super::*;
     use chrono::Duration;
+    #[test]
+    fn excluded_keys_keep_sdk_positions_but_never_receive_health_checks() {
+        let mut catalog = super::super::Catalog::default();
+        catalog
+            .load(&json!({"api-keys":{"claude":[
+                {"keys":[{"api-key":"a","excluded-models":["*"]}]},
+                {"excluded-models":["old"," * "],"keys":[
+                    {"api-key":"b"},{"api-key":"c","excluded-models":null},
+                    {"api-key":"d","excluded-models":[]},{"api-key":"e","excluded-models":["old*"]}
+                ]}
+            ]}}))
+            .unwrap();
+        let accounts = (0..5)
+            .map(|index| {
+                serde_json::from_value(json!({
+                    "auth_index":index.to_string(),"identity":"test","provider":"claude",
+                    "config_index":index,"key_index":-1,"name":"","disabled":false
+                }))
+                .unwrap()
+            })
+            .collect();
+        let state = Snapshot {
+            providers: catalog.providers(),
+            activity: Activity {
+                accounts,
+                ..Activity::default()
+            },
+            ..Snapshot::default()
+        };
+        let mixed = &state.providers[1];
+        assert!(mixed.enabled());
+        assert_eq!(state.key_index(&mixed.keys[2].id).as_deref(), Some("3"));
+        let (targets, skipped) = state.check_targets(None);
+        assert_eq!(skipped, 3);
+        assert_eq!(
+            targets
+                .iter()
+                .map(|a| a.auth_index.as_str())
+                .collect::<Vec<_>>(),
+            ["3", "4"]
+        );
+        assert_eq!(state.check_targets(Some("1")), (vec![], 1));
+    }
+
     #[test]
     fn cooldowns_are_optional_scoped_and_expire_at_the_absolute_deadline() {
         let now = Utc::now();

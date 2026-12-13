@@ -41,7 +41,8 @@ use providers::{Catalog, Rejected};
 pub use health::{Availability, Check, Health, short_time};
 pub use priority::Provider;
 pub use providers::{
-    Alias, Edit, Endpoint, GroupDraft, KeyDraft, Kind, OAuthModels, ProviderGroup, Secret,
+    Alias, DisabledReason, Edit, Endpoint, GroupDraft, KeyDraft, Kind, OAuthModels, ProviderGroup,
+    Secret,
 };
 
 pub const PORT: u16 = 18327;
@@ -1151,7 +1152,7 @@ mod tests {
                 (
                     g.name.as_str(),
                     g.kind,
-                    g.enabled,
+                    g.enabled(),
                     g.keys.iter().map(|k| k.masked.as_str()).collect(),
                 )
             })
@@ -1236,6 +1237,35 @@ mod tests {
         assert!(first.providers.is_empty());
         assert!(first.config_error.is_some());
         assert_no_secrets(&format!("{first:?}"));
+        drop(commands);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_enable_rejects_an_externally_changed_rule() {
+        let (root, paths) = fixture("legacy");
+        let mut doc = config(&paths);
+        doc["api-keys"]["claude"][0]["keys"] =
+            json!([{"api-key":CLAUDE_A,"excluded-models":["*"]}]);
+        std::fs::write(paths.config(), doc.to_string()).unwrap();
+        let (commands, snapshots, handle) =
+            spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
+        let first = settled(&snapshots, "initial");
+        assert!(!first.providers[0].enabled());
+        let enable = |s: &Snapshot| Edit::EnableExcluded {
+            group: s.providers[0].id.clone(),
+        };
+        doc["api-keys"]["claude"][0]["keys"][0]["excluded-models"] = json!(["*", "private"]);
+        std::fs::write(paths.config(), doc.to_string()).unwrap();
+        commands.send(edit(&first, 1, enable(&first))).unwrap();
+        let stale = settled(&snapshots, "stale enable");
+        assert_eq!(stale.message, STALE);
+        assert_eq!(config(&paths), doc);
+        commands.send(edit(&stale, 2, enable(&stale))).unwrap();
+        assert!(settled(&snapshots, "enable").providers[0].enabled());
+        doc["api-keys"]["claude"][0]["keys"][0]["excluded-models"] = json!(["private"]);
+        assert_eq!(config(&paths), doc);
         drop(commands);
         handle.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();

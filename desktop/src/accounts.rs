@@ -2,7 +2,8 @@ use gpui::{prelude::*, *};
 
 use crate::ui::*;
 use crate::worker::{
-    Account, Availability, Check, Command, Edit, Endpoint, Provider, ProviderGroup, short_time,
+    Account, Availability, Check, Command, DisabledReason, Edit, Endpoint, Provider, ProviderGroup,
+    short_time,
 };
 use crate::{Filter, Relay};
 use chrono::Utc;
@@ -66,8 +67,8 @@ impl Entry<'_> {
                 };
                 (headline, tone)
             }
+            Entry::Api(g) if !g.enabled() => ("Disabled".into(), Tone::Quiet),
             Entry::Api(g) if g.issue.is_some() => ("Needs attention".into(), Tone::Bad),
-            Entry::Api(g) if !g.enabled => ("Disabled".into(), Tone::Quiet),
             Entry::Api(_) => ("Enabled".into(), Tone::Good),
         }
     }
@@ -160,7 +161,7 @@ impl Relay {
             .iter()
             .filter(|a| a.availability == Availability::Disabled)
             .count()
-            + self.state.providers.iter().filter(|g| !g.enabled).count();
+            + self.state.providers.iter().filter(|g| !g.enabled()).count();
         let keys: usize = self.state.providers.iter().map(|g| g.keys.len()).sum();
         let can_login = self.state.running && !self.state.busy;
         let shown: Vec<(usize, &Entry)> = entries
@@ -321,20 +322,23 @@ impl Relay {
             Entry::Api(g) => {
                 let revision = self.state.revision;
                 let group = g.id.clone();
-                let enabled = !g.enabled;
+                let edit = match g.disabled {
+                    Some(DisabledReason::AllExcluded { can_enable }) => {
+                        can_enable.then_some(Edit::EnableExcluded { group })
+                    }
+                    _ => Some(Edit::SetEnabled {
+                        group,
+                        enabled: !g.enabled(),
+                    }),
+                };
                 toggle_switch(
                     ("enabled", index),
-                    g.enabled,
-                    self.can_edit(),
+                    g.enabled(),
+                    self.can_edit() && edit.is_some(),
                     move |v, _, cx| {
-                        v.send_edit(
-                            Edit::SetEnabled {
-                                group: group.clone(),
-                                enabled,
-                            },
-                            revision,
-                            cx,
-                        );
+                        if let Some(edit) = &edit {
+                            v.send_edit(edit.clone(), revision, cx);
+                        }
                     },
                     cx,
                 )
@@ -372,6 +376,24 @@ impl Relay {
             .gap(px(7.))
             .child(row().child(details).child(switch))
             .child(self.request_strip(&indices))
+            .when_some(
+                match entry {
+                    Entry::Api(g) => g.disabled,
+                    _ => None,
+                },
+                |d, reason| match reason {
+                    DisabledReason::AllExcluded { can_enable } => d.child(label(
+                        if can_enable {
+                            "All models excluded. Enabling removes * from this key’s exclusions."
+                        } else {
+                            "All models excluded. Review the rules in the configuration."
+                        },
+                        12.,
+                        MUTED,
+                    )),
+                    _ => d,
+                },
+            )
             .when(self.state.running && matches!(entry, Entry::Api(_)), |d| {
                 d.child(
                     row()
@@ -514,13 +536,16 @@ impl Relay {
                 cx,
             ));
         let detail = stack().gap(px(6.)).child(header);
+        if key.all_excluded {
+            return detail.child(label("Disabled · All models excluded", 12., MUTED));
+        }
         let Some(auth_index) = self.state.key_index(&key.id) else {
-            return detail.when(group.enabled && self.state.running, |d| {
+            return detail.when(group.enabled() && self.state.running, |d| {
                 d.child(label("Key activity unavailable", 12., MUTED))
             });
         };
         let selected = auth_index.clone();
-        let ready = !self.state.busy && group.enabled && self.state.bound(&auth_index).is_some();
+        let ready = !self.state.busy && group.enabled() && self.state.bound(&auth_index).is_some();
         detail
             .when(group.keys.len() > 1, |d| {
                 d.child(self.request_strip(std::slice::from_ref(&auth_index)))
@@ -573,7 +598,7 @@ impl Relay {
                         .child(fact(
                             "Availability",
                             label(
-                                if g.enabled {
+                                if g.enabled() {
                                     "Enabled"
                                 } else {
                                     "Disabled. The proxy does not use this provider."

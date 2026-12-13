@@ -284,7 +284,7 @@ impl Demo {
         let mut claude = 0;
         let mut compat = 0;
         for g in &self.snapshot.providers {
-            if g.kind == super::Kind::Claude && !g.enabled {
+            if g.disabled == Some(super::DisabledReason::Parked) {
                 continue;
             }
             for (j, k) in g.keys.iter().enumerate() {
@@ -312,7 +312,7 @@ impl Demo {
                         "openai-compatibility"
                     }
                     .into(),
-                    disabled: !g.enabled,
+                    disabled: !g.enabled() || k.all_excluded,
                     config_index: if is_claude { claude } else { compat },
                     key_index: if is_claude { -1 } else { j as i64 },
                 });
@@ -419,7 +419,7 @@ impl Demo {
             );
             ids.extend(models.aliases.iter().map(|a| a.alias.clone()));
         }
-        for group in self.catalog.providers().iter().filter(|g| g.enabled) {
+        for group in self.catalog.providers().iter().filter(|g| g.enabled()) {
             ids.extend(group.models.iter().map(|m| {
                 if m.alias.is_empty() {
                     m.name.clone()
@@ -458,30 +458,13 @@ impl Demo {
                 self.report("", false)
             }
             Command::CheckAccounts(only) => {
-                let mut checked = 0;
-                let mut skipped = if only.is_none() {
-                    self.snapshot
-                        .providers
-                        .iter()
-                        .filter(|g| !g.enabled && g.kind == super::Kind::Claude)
-                        .map(|g| g.keys.len())
-                        .sum::<usize>()
-                } else {
-                    0
-                };
-                for a in &self.snapshot.activity.accounts {
-                    if only.as_ref().is_some_and(|i| i != &a.auth_index) {
-                        continue;
-                    }
-                    if a.disabled {
-                        skipped += 1;
-                        continue;
-                    }
+                let (accounts, skipped) = self.snapshot.check_targets(only.as_deref());
+                let checked = accounts.len();
+                for a in accounts {
                     self.snapshot.checks.insert(
                         a.auth_index.clone(),
                         "Demo · read-only health check passed".into(),
                     );
-                    checked += 1;
                 }
                 self.report(
                     format!("Demo checked {checked} accounts · {skipped} disabled skipped"),
@@ -830,7 +813,7 @@ mod tests {
         let saved = next(&snapshots);
         assert!(!saved.error, "{saved:?}");
         assert!(saved.message.ends_with("in this demo window"));
-        assert!(!saved.providers[2].enabled);
+        assert!(!saved.providers[2].enabled());
 
         let add = Edit::SaveGroup {
             group: None,
