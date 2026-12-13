@@ -39,7 +39,7 @@ pub const AMBER: Swatch = Swatch(0x905100, 0xf5bb60);
 pub const TRACK: Swatch = Swatch(0xcacbd7, 0x545568);
 pub const KNOB: Swatch = Swatch(0xffffff, 0xffffff);
 pub const BRAND: Swatch = Swatch(0x6044d5, 0x7455dc);
-const CLAUDE: Swatch = Swatch(0xb84620, 0xff966f);
+pub const CLAUDE: Swatch = Swatch(0xb84620, 0xff966f);
 
 #[derive(Clone, Copy)]
 pub enum Tone {

@@ -2,11 +2,39 @@ use gpui::{prelude::*, *};
 
 use crate::ui::*;
 use crate::worker::{
-    Account, Availability, Check, Command, DisabledReason, Edit, Endpoint, Provider, ProviderGroup,
-    short_time,
+    Account, Availability, Check, Command, Cooldown, DisabledReason, Edit, Endpoint, Kind,
+    Provider, ProviderGroup, short_time,
 };
-use crate::{Filter, Relay};
-use chrono::Utc;
+use crate::{Filter, Relay, Snapshot};
+use chrono::{DateTime, Utc};
+use std::cmp::Reverse;
+
+impl Filter {
+    const OPTIONS: [(Self, &'static str); 7] = [
+        (Self::All, "All"),
+        (Self::Claude, "Claude"),
+        (Self::Codex, "Codex"),
+        (Self::ApiKey, "API key"),
+        (Self::Disabled, "Disabled"),
+        (Self::Cooldown, "Cooldown"),
+        (Self::Issues, "Issues"),
+    ];
+
+    fn empty(self, state: &Snapshot, now: DateTime<Utc>) -> &'static str {
+        match self {
+            Self::All => "Sign in with Claude or Codex, or add an API provider.",
+            Self::Claude => "No Claude accounts or API providers.",
+            Self::Codex => "No Codex accounts.",
+            Self::ApiKey => "No API providers. Select Add API provider to add one.",
+            Self::Disabled => "No disabled accounts or providers.",
+            Self::Cooldown if !state.running || !state.activity.fresh(now) => {
+                "Cooldowns unavailable. Relay needs current activity."
+            }
+            Self::Cooldown => "No active cooldowns reported.",
+            Self::Issues => "No issues found.",
+        }
+    }
+}
 
 pub enum Entry<'a> {
     OAuth(&'a Account),
@@ -21,7 +49,7 @@ impl Entry<'_> {
         }
     }
 
-    pub fn indices(&self, state: &crate::Snapshot) -> Vec<String> {
+    fn indices(&self, state: &Snapshot) -> Vec<String> {
         match self {
             Entry::OAuth(a) => vec![a.index.clone()],
             Entry::Api(g) => g
@@ -32,18 +60,51 @@ impl Entry<'_> {
         }
     }
 
-    pub fn has_issue(&self, state: &crate::Snapshot) -> bool {
-        if self
-            .indices(state)
-            .iter()
-            .filter_map(|id| state.bound(id))
-            .any(|a| a.active(Utc::now()).next().is_some())
-        {
-            return true;
-        }
+    fn provider(&self) -> Option<Provider> {
         match self {
-            Entry::OAuth(a) => a.health.has_issue(),
-            Entry::Api(g) => g.issue.is_some(),
+            Self::OAuth(a) => Provider::parse(&a.provider),
+            Self::Api(g) if g.kind == Kind::Claude => Some(Provider::Claude),
+            Self::Api(_) => None,
+        }
+    }
+
+    fn disabled(&self) -> bool {
+        match self {
+            Self::OAuth(a) => a.availability == Availability::Disabled,
+            Self::Api(g) => !g.enabled(),
+        }
+    }
+
+    fn timer<'a>(&self, state: &'a Snapshot, now: DateTime<Utc>) -> Option<&'a Cooldown> {
+        if !state.running || !state.activity.fresh(now) {
+            return None;
+        }
+        self.indices(state)
+            .iter()
+            .filter_map(|id| state.activity.identity(id))
+            .filter(|i| match self {
+                Self::OAuth(a) => !a.identity.is_empty() && i.identity == a.identity,
+                Self::Api(_) => true,
+            })
+            .flat_map(|a| a.active(now))
+            .min_by_key(|t| t.retry_at)
+    }
+
+    pub fn matches(&self, filter: Filter, state: &Snapshot, now: DateTime<Utc>) -> bool {
+        match filter {
+            Filter::All => true,
+            Filter::Claude => self.provider() == Some(Provider::Claude),
+            Filter::Codex => self.provider() == Some(Provider::Codex),
+            Filter::ApiKey => matches!(self, Self::Api(_)),
+            Filter::Disabled => self.disabled(),
+            Filter::Cooldown => self.timer(state, now).is_some(),
+            Filter::Issues => {
+                self.timer(state, now).is_some()
+                    || match self {
+                        Self::OAuth(a) => a.health.has_issue(),
+                        Self::Api(g) => g.issue.is_some(),
+                    }
+            }
         }
     }
 
@@ -92,14 +153,30 @@ fn endpoint_text(endpoint: &Endpoint) -> String {
     }
 }
 
-impl Relay {
+impl Snapshot {
     pub fn entries(&self) -> Vec<Entry<'_>> {
-        self.state
-            .accounts
-            .iter()
+        let mut accounts: Vec<_> = self.accounts.iter().collect();
+        accounts.sort_unstable_by_key(|a| {
+            (
+                &a.provider,
+                a.availability == Availability::Disabled,
+                Reverse(a.priority),
+                &a.name,
+            )
+        });
+        accounts
+            .into_iter()
             .map(Entry::OAuth)
-            .chain(self.state.providers.iter().map(Entry::Api))
+            .chain(self.providers.iter().map(Entry::Api))
             .collect()
+    }
+}
+
+impl Relay {
+    pub fn select_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.account_scroll.set_offset(Point::default());
+        cx.notify();
     }
 
     fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -153,30 +230,20 @@ impl Relay {
     }
 
     pub fn accounts_view(&self, cx: &Context<Self>) -> Div {
-        let entries = self.entries();
-        let issues = entries.iter().filter(|e| e.has_issue(&self.state)).count();
-        let disabled = self
-            .state
-            .accounts
-            .iter()
-            .filter(|a| a.availability == Availability::Disabled)
-            .count()
-            + self.state.providers.iter().filter(|g| !g.enabled()).count();
-        let keys: usize = self.state.providers.iter().map(|g| g.keys.len()).sum();
+        let now = Utc::now();
+        let entries = self.state.entries();
         let can_login = self.state.running && !self.state.busy;
-        let shown: Vec<(usize, &Entry)> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| self.filter == Filter::All || e.has_issue(&self.state))
-            .collect();
+        let matching = |filter| {
+            entries
+                .iter()
+                .filter(move |e| e.matches(filter, &self.state, now))
+        };
+        let shown: Vec<_> = matching(self.filter).collect();
         panel()
             .child(
                 row()
                     .flex_wrap()
                     .p(px(18.))
-                    .child(bold("All accounts", 16., INK))
-                    .child(label(entries.len().to_string(), 14., MUTED))
-                    .child(div().flex_1())
                     .children([Provider::Claude, Provider::Codex].map(|provider| {
                         let title = provider_title(provider.name());
                         button(
@@ -203,36 +270,17 @@ impl Relay {
                     .px(px(18.))
                     .pb(px(14.))
                     .gap(px(6.))
-                    .child(segment(
-                        "filter-all",
-                        format!("All {}", entries.len()),
-                        self.filter == Filter::All,
-                        |v, _, cx| {
-                            v.filter = Filter::All;
-                            cx.notify()
-                        },
-                        cx,
-                    ))
-                    .child(segment(
-                        "filter-issues",
-                        format!("Issues {issues}"),
-                        self.filter == Filter::Issues,
-                        |v, _, cx| {
-                            v.filter = Filter::Issues;
-                            cx.notify()
-                        },
-                        cx,
-                    ))
-                    .child(div().flex_1())
-                    .child(label(
-                        format!(
-                            "{} OAuth · {} API providers ({keys} keys) · {disabled} disabled",
-                            self.state.accounts.len(),
-                            self.state.providers.len()
-                        ),
-                        12.,
-                        MUTED,
-                    )),
+                    .children(Filter::OPTIONS.map(|(filter, title)| {
+                        let count = matching(filter).count();
+                        segment(
+                            title,
+                            format!("{title} {count}"),
+                            self.filter == filter,
+                            move |v, _, cx| v.select_filter(filter, cx),
+                            cx,
+                        )
+                        .px(px(8.))
+                    })),
             )
             .when_some(self.state.config_error.clone(), |d, error| {
                 d.child(section().child(label(error, 13., RED)))
@@ -253,37 +301,29 @@ impl Relay {
                         .items_center()
                         .gap(px(8.))
                         .child(glyph("Accounts", MUTED))
-                        .child(label(
-                            if self.filter == Filter::Issues {
-                                "No issues found."
-                            } else {
-                                "No accounts yet. Sign in with Claude or Codex, or add an API provider."
-                            },
-                            14.,
-                            MUTED,
-                        )),
+                        .child(label(self.filter.empty(&self.state, now), 14., MUTED)),
                 )
             })
-            .children(shown.into_iter().map(|(index, entry)| match entry {
-                Entry::OAuth(account) => self.oauth_row(index, entry, account, cx),
-                Entry::Api(group) => self.api_row(index, entry, group, cx),
+            .children(shown.into_iter().map(|entry| {
+                let card = match entry {
+                    Entry::OAuth(account) => self.oauth_row(entry, account, cx),
+                    Entry::Api(group) => self.api_row(entry, group, cx),
+                };
+                card.id(entry.key())
             }))
     }
 
-    fn entry_header(&self, index: usize, entry: &Entry, sub: String, cx: &Context<Self>) -> Div {
+    fn entry_header(&self, entry: &Entry, sub: String, cx: &Context<Self>) -> Div {
         let key = entry.key();
         let open = self.expanded.contains(&key);
         let indices = entry.indices(&self.state);
         let now = Utc::now();
-        let timer = indices
-            .iter()
-            .filter_map(|id| self.state.bound(id))
-            .flat_map(|a| a.active(now))
-            .min_by_key(|t| t.retry_at);
-        let (status, tone) = if let Some(t) = timer {
+        let (status, tone) = if let Some(t) = entry.timer(&self.state, now)
+            && !entry.disabled()
+        {
             let scope = if !t.account_wide() {
                 "Model timer"
-            } else if indices.len() > 1 {
+            } else if matches!(entry, Entry::Api(g) if g.keys.len() > 1) {
                 "Key timer"
             } else {
                 "All models"
@@ -302,7 +342,7 @@ impl Relay {
                     .bound(&id)
                     .is_some_and(|i| !identity.is_empty() && i.identity == identity);
                 toggle_switch(
-                    ("enabled", index),
+                    "enabled",
                     on,
                     ready && !self.state.busy,
                     move |v, _, cx| {
@@ -332,7 +372,7 @@ impl Relay {
                     }),
                 };
                 toggle_switch(
-                    ("enabled", index),
+                    "enabled",
                     g.enabled(),
                     self.can_edit() && edit.is_some(),
                     move |v, _, cx| {
@@ -349,26 +389,38 @@ impl Relay {
             Entry::Api(_) => chip("API key", Tone::Warn),
         };
         let details = row()
-            .id(("entry", index))
+            .id("entry")
             .flex_1()
             .min_w_0()
             .tab_index(0)
             .cursor_pointer()
             .border_1()
             .border_color(rgba(0))
-            .hover(|d| d.bg(paint(SOFT)))
+            .group("entry-details")
+            .rounded(px(7.))
             .focus(|d| d.border_color(paint(VIOLET)))
             .child(badge.w(px(64.)).flex().justify_center())
+            .when_some(entry.provider(), |d, provider| {
+                d.child(match provider {
+                    Provider::Claude => glyph("Claude", CLAUDE),
+                    Provider::Codex => glyph("Codex", VIOLET),
+                })
+            })
             .child(
                 stack()
                     .flex_1()
                     .min_w_0()
                     .gap(px(4.))
                     .child(bold(entry.name().to_string(), 14., INK).truncate())
-                    .child(label(sub, 12., MUTED).truncate()),
+                    .when(!sub.is_empty(), |d| {
+                        d.child(label(sub, 12., MUTED).truncate())
+                    }),
             )
             .child(chip(status, tone))
-            .child(glyph(if open { "up" } else { "down" }, MUTED))
+            .child(
+                glyph(if open { "up" } else { "down" }, MUTED)
+                    .group_hover("entry-details", |s| s.text_color(paint(VIOLET))),
+            )
             .on_click(cx.listener(move |v, _, _, cx| v.toggle(&key, cx)));
         stack()
             .px(px(18.))
@@ -405,24 +457,25 @@ impl Relay {
                             )
                             .flex_1(),
                         )
-                        .child(settings_link(("api-settings", index), cx)),
+                        .child(settings_link("api-settings", cx)),
                 )
             })
     }
 
-    fn oauth_row(&self, index: usize, entry: &Entry, a: &Account, cx: &Context<Self>) -> Div {
+    fn oauth_row(&self, entry: &Entry, a: &Account, cx: &Context<Self>) -> Div {
         let usage = a.health.usage.as_ref();
-        let mut sub = format!("{} · priority {}", provider_title(&a.provider), a.priority);
-        if let Some(usage) = usage {
-            sub.push_str(&format!(" · {:.0}% used", usage.used_percent));
-        }
+        let sub = match (entry.provider(), usage) {
+            (Some(_), Some(u)) => format!("{:.0}% used", u.used_percent),
+            (Some(_), None) => String::new(),
+            (None, _) => provider_title(&a.provider),
+        };
         let open = self.expanded.contains(&entry.key());
         let manual = self.state.running && !self.state.busy && !self.state.automatic;
         let priority = a.priority;
         stack()
             .border_t_1()
             .border_color(paint(LINE))
-            .child(self.entry_header(index, entry, sub, cx))
+            .child(self.entry_header(entry, sub, cx))
             .when(open, |d| {
                 d.child(
                     stack()
@@ -461,7 +514,7 @@ impl Relay {
                             "Priority",
                             row()
                                 .child(button(
-                                    ("down", index),
+                                    "down",
                                     "−",
                                     "",
                                     manual
@@ -483,7 +536,7 @@ impl Relay {
                                 ))
                                 .child(bold(priority.to_string(), 14., INK))
                                 .child(button(
-                                    ("up", index),
+                                    "up",
                                     "+",
                                     "",
                                     manual
@@ -509,12 +562,12 @@ impl Relay {
                         ))
                         .child(fact("Account file", label(a.name.clone(), 12., MUTED)))
                         .child(self.request_detail(&a.index,cx))
-                        .child(self.oauth_controls(index,a,cx)),
+                        .child(self.oauth_controls(a,cx)),
                 )
             })
     }
 
-    fn key_detail(&self, index: usize, group: &ProviderGroup, k: usize, cx: &Context<Self>) -> Div {
+    fn key_detail(&self, group: &ProviderGroup, k: usize, cx: &Context<Self>) -> Div {
         let key = &group.keys[k];
         let id = key.id.clone();
         let header = row()
@@ -528,7 +581,7 @@ impl Relay {
             })
             .child(div().flex_1())
             .child(button(
-                ("copy-key", index * 100 + k),
+                ("copy-key", k),
                 "Copy",
                 "copy",
                 !self.state.busy && !self.state.demo,
@@ -552,7 +605,7 @@ impl Relay {
             })
             .child(self.request_detail(&auth_index, cx))
             .child(button(
-                ("api-check", index * 100 + k),
+                ("api-check", k),
                 "Check key",
                 "",
                 ready,
@@ -564,12 +617,15 @@ impl Relay {
             })
     }
 
-    fn api_row(&self, index: usize, entry: &Entry, g: &ProviderGroup, cx: &Context<Self>) -> Div {
+    fn api_row(&self, entry: &Entry, g: &ProviderGroup, cx: &Context<Self>) -> Div {
         let keys = match g.keys.len() {
             1 => "1 key".to_string(),
             n => format!("{n} keys"),
         };
-        let sub = format!("{} · {keys}", g.kind.title());
+        let sub = match g.kind {
+            Kind::Claude => keys,
+            Kind::OpenAiCompatible => format!("{} · {keys}", g.kind.title()),
+        };
         let open = self.expanded.contains(&entry.key());
         let editable = self.can_edit();
         let health = match g.issue {
@@ -582,7 +638,7 @@ impl Relay {
         stack()
             .border_t_1()
             .border_color(paint(LINE))
-            .child(self.entry_header(index, entry, sub, cx))
+            .child(self.entry_header(entry, sub, cx))
             .when(open, |d| {
                 d.child(
                     stack()
@@ -613,7 +669,7 @@ impl Relay {
                         ))
                         .child(fact(
                             "Keys",
-                            stack().gap(px(12.)).children((0..g.keys.len()).map(|k|self.key_detail(index,g,k,cx))),
+                            stack().gap(px(12.)).children((0..g.keys.len()).map(|k|self.key_detail(g,k,cx))),
                         ))
                         .child(fact(
                             "Models",
@@ -641,7 +697,7 @@ impl Relay {
                                 .flex_wrap()
                                 .pt(px(4.))
                                 .child(button(
-                                    ("edit", index),
+                                    "edit",
                                     "Edit",
                                     "",
                                     !self.state.busy,
@@ -652,7 +708,7 @@ impl Relay {
                                     cx,
                                 ))
                                 .child(button(
-                                    ("delete", index),
+                                    "delete",
                                     "Delete…",
                                     "",
                                     editable,
@@ -788,9 +844,123 @@ impl Relay {
 
 #[cfg(test)]
 mod tests {
-    use super::{Requests, Utc};
+    use super::{Filter, Requests, Snapshot, Utc};
     use chrono::Duration;
     use serde_json::json;
+
+    fn demo() -> Snapshot {
+        let (commands, snapshots, handle) = crate::worker::launch(&crate::Mode::Demo);
+        let state = snapshots.recv().unwrap();
+        drop(commands);
+        handle.join().unwrap();
+        state
+    }
+
+    #[test]
+    fn filters_count_api_groups_once_and_only_codex_sign_ins_as_codex() {
+        let mut state = demo();
+        state.providers[2].name = "Codex".into();
+        let now = Utc::now();
+        let entries = state.entries();
+        let counts = Filter::OPTIONS.map(|(filter, title)| {
+            (
+                title,
+                entries
+                    .iter()
+                    .filter(|e| e.matches(filter, &state, now))
+                    .count(),
+            )
+        });
+        assert_eq!(
+            counts,
+            [
+                ("All", 11),
+                ("Claude", 5),
+                ("Codex", 4),
+                ("API key", 4),
+                ("Disabled", 3),
+                ("Cooldown", 2),
+                ("Issues", 6),
+            ]
+        );
+        assert!(
+            entries
+                .iter()
+                .filter(|e| e.matches(Filter::Codex, &state, now))
+                .all(|e| !e.matches(Filter::ApiKey, &state, now))
+        );
+    }
+
+    #[test]
+    fn cooldowns_cover_credentials_and_individual_key_models_only_while_fresh() {
+        let mut state = demo();
+        let now = Utc::now();
+        let cooling = |s: &Snapshot, at| {
+            s.entries()
+                .iter()
+                .filter(|e| e.matches(Filter::Cooldown, s, at))
+                .map(|e| e.name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            cooling(&state, now),
+            ["night@example.com", "Anthropic direct"]
+        );
+        assert!(cooling(&state, now + Duration::seconds(16)).is_empty());
+        let later = now + Duration::minutes(9);
+        state.activity.until = later.to_rfc3339();
+        assert_eq!(cooling(&state, later), ["night@example.com"]);
+        state
+            .accounts
+            .iter_mut()
+            .find(|a| a.name == "codex-night.json")
+            .unwrap()
+            .identity = "changed".into();
+        assert!(cooling(&state, later).is_empty());
+        state.running = false;
+        state.activity.until = now.to_rfc3339();
+        assert!(cooling(&state, now).is_empty());
+    }
+
+    #[test]
+    fn cards_follow_applied_priorities_and_keep_ids_and_api_order() {
+        let mut state = demo();
+        state.accounts.reverse();
+        for account in &mut state.accounts {
+            account.priority = match account.name.as_str() {
+                "codex-backup.json" => i32::MAX,
+                "claude-work.json" | "codex-night.json" => 5,
+                _ => -2,
+            };
+        }
+        let before = state.accounts.clone();
+        for automatic in [true, false] {
+            state.automatic = automatic;
+            let entries = state.entries();
+            let keys = entries.iter().map(|e| e.key()).collect::<Vec<_>>();
+            assert_eq!(
+                &keys[..7],
+                [
+                    "oauth:claude-work.json",
+                    "oauth:claude-lab.json",
+                    "oauth:claude-personal.json",
+                    "oauth:codex-night.json",
+                    "oauth:codex-dev.json",
+                    "oauth:codex-team.json",
+                    "oauth:codex-backup.json",
+                ]
+            );
+            assert_eq!(
+                &keys[7..],
+                state
+                    .providers
+                    .iter()
+                    .map(|g| format!("api:{}", g.id))
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(state.accounts, before);
+    }
 
     #[test]
     fn grouped_history_uses_timestamps_keeps_gaps_and_counts_every_key() {

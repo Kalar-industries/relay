@@ -1,6 +1,6 @@
 mod activity;
 mod api;
-pub use activity::{Activity, Credit, Credits, Identity, Sample, forecast};
+pub use activity::{Activity, Cooldown, Credit, Credits, Identity, Sample, forecast};
 mod child;
 mod demo;
 mod edit;

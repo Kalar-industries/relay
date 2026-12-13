@@ -52,6 +52,11 @@ impl Page {
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
     All,
+    Claude,
+    Codex,
+    ApiKey,
+    Disabled,
+    Cooldown,
     Issues,
 }
 
@@ -66,6 +71,7 @@ struct Relay {
     search: TextField,
     notice: Option<String>,
     filter: Filter,
+    account_scroll: ScrollHandle,
     expanded: HashSet<String>,
     editor: Option<Editor>,
     confirm: Option<Confirm>,
@@ -552,6 +558,12 @@ impl Render for Relay {
                         stack()
                             .id(self.page.title().to_lowercase())
                             .overflow_y_scroll()
+                            .when(
+                                self.page == Page::Accounts
+                                    && self.editor.is_none()
+                                    && self.confirm.is_none(),
+                                |d| d.track_scroll(&self.account_scroll),
+                            )
                             .flex_1()
                             .min_h_0()
                             .px(px(32.))
@@ -703,6 +715,7 @@ fn main() {
                         search: TextField::new(cx, "Type to filter models", 128),
                         notice: None,
                         filter: Filter::All,
+                        account_scroll: ScrollHandle::new(),
                         expanded: HashSet::new(),
                         editor: None,
                         confirm: None,

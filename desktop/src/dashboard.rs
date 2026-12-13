@@ -19,8 +19,11 @@ impl Relay {
     pub fn overview(&self, cx: &Context<Self>) -> Div {
         let now = Utc::now();
         let state = &self.state;
-        let entries = self.entries();
-        let issues = entries.iter().filter(|e| e.has_issue(state)).count();
+        let entries = state.entries();
+        let issues = entries
+            .iter()
+            .filter(|e| e.matches(Filter::Issues, state, now))
+            .count();
         let fresh = state.running && state.activity.fresh(now);
         let timers = state
             .activity
@@ -173,11 +176,12 @@ impl Relay {
                                 "Accounts",
                                 true,
                                 move |v, w, cx| {
-                                    v.filter = if issues > 0 {
+                                    let filter = if issues > 0 {
                                         Filter::Issues
                                     } else {
                                         Filter::All
                                     };
+                                    v.select_filter(filter, cx);
                                     v.navigate(Page::Accounts, w, cx)
                                 },
                                 cx,
@@ -302,7 +306,7 @@ impl Relay {
             .w(px(98.)),
         )
     }
-    pub fn oauth_controls(&self, index: usize, a: &Account, cx: &Context<Self>) -> Div {
+    pub fn oauth_controls(&self, a: &Account, cx: &Context<Self>) -> Div {
         let enabled = self.state.running
             && !self.state.busy
             && self
@@ -310,9 +314,9 @@ impl Relay {
                 .bound(&a.index)
                 .is_some_and(|i| !a.identity.is_empty() && i.identity == a.identity);
         let mut controls = row().flex_wrap().gap(px(6.));
-        for (i, title, action, value) in [
-            (0, "Edit label", "label", "".to_string()),
-            (2, "Delete", "delete", a.name.clone()),
+        for (title, action, value) in [
+            ("Edit label", "label", "".to_string()),
+            ("Delete", "delete", a.name.clone()),
         ] {
             let account = a.clone();
             let detail = if action == "delete" {
@@ -321,7 +325,7 @@ impl Relay {
                 "Change the label for this Relay sign-in."
             };
             controls = controls.child(button(
-                ("oauth-action", index * 10 + i),
+                action,
                 title,
                 "",
                 enabled,
@@ -348,7 +352,7 @@ impl Relay {
             let account = a.clone();
             let detail = "Sign in with this same account in the browser. A different account creates another sign-in.";
             controls = controls.child(button(
-                ("relink", index),
+                "relink",
                 "Relink",
                 "",
                 enabled,
@@ -367,7 +371,7 @@ impl Relay {
         }
         let check_index = a.index.clone();
         controls = controls.child(button(
-            ("oauth-check", index),
+            "oauth-check",
             "Check quota / health",
             "",
             enabled && a.availability == Availability::Enabled,
@@ -453,7 +457,7 @@ impl Relay {
                     }
                 );
                 content = content.child(button(
-                    ("redeem", index * 100 + i),
+                    ("redeem", i),
                     format!("Redeem {}", credit.label),
                     "",
                     enabled
@@ -488,7 +492,7 @@ impl Relay {
             let account = a.clone();
             let detail = "Open claude.ai/settings/usage. Verify the account in the browser before using a reset. Relay sends no credentials to the browser.";
             content = content.child(button(
-                ("usage-page", index),
+                "usage-page",
                 "Open official Usage page",
                 "",
                 enabled,
