@@ -136,7 +136,6 @@ pub fn glyph(name: &str, color: Swatch) -> Svg {
         "Accounts" => {
             "M15 21v-2a6 5 0 0 0-12 0v2M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 5q6 3 0 6M18 15q4 1 3 6"
         }
-        "Models" => "M12 2 2 7l10 5 10-5zM2 12l10 5 10-5M2 17l10 5 10-5",
         "Live routing" => {
             "M3 5h4v4H3zM17 3h4v4h-4zM17 17h4v4h-4zM7 7c7 0 3-2 10-2M7 7c7 0 3 12 10 12"
         }

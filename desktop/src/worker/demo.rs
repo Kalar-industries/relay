@@ -8,7 +8,7 @@ use super::activity::{Activity, Client, Cooldown, Identity, Sample, Scope};
 use super::api::{AuthFile, AuthStatus};
 use super::health::ProbeError;
 use super::priority::{self, Plan, Provider, Window};
-use super::providers::{Catalog, ModelAccess, excluded};
+use super::providers::{Catalog, ModelAccess};
 use super::{Account, Channels, Command, Edit, Edited, PORT, STALE, STOP_TO_SAVE, Snapshot, edit};
 
 const CLAUDE_MODELS: [&str; 3] = ["claude-haiku-4-5", "claude-opus-4-5", "claude-sonnet-4-5"];
@@ -180,7 +180,6 @@ impl Demo {
         let loaded = self.catalog.load(&self.doc);
         self.snapshot.config_error = loaded.err();
         self.snapshot.providers = self.catalog.providers();
-        self.snapshot.oauth_models = self.catalog.oauth_models();
         self.snapshot.revision = self.catalog.revision();
     }
 
@@ -198,12 +197,10 @@ impl Demo {
                 .iter()
                 .map(|f| Account::view(f, self.probes.get(&f.name), now))
                 .collect();
-            self.snapshot.models = self.models();
             self.sample_activity();
         } else {
             self.snapshot.activity = Activity::default();
             self.snapshot.accounts.clear();
-            self.snapshot.models.clear();
         }
         let message = match (notes.is_empty(), self.snapshot.running) {
             (false, _) => notes.join(". "),
@@ -214,14 +211,6 @@ impl Demo {
     }
 
     fn sample_activity(&mut self) {
-        self.snapshot.known_models.insert(
-            "claude".into(),
-            CLAUDE_MODELS.iter().map(|m| m.to_string()).collect(),
-        );
-        self.snapshot.known_models.insert(
-            "codex".into(),
-            CODEX_MODELS.iter().map(|m| m.to_string()).collect(),
-        );
         let now = Utc::now();
         let mut activity = Activity {
             since: (now - Duration::minutes(45)).to_rfc3339(),
@@ -249,6 +238,25 @@ impl Demo {
                     });
                 }
             }
+            let catalog = if a.provider == "claude" {
+                CLAUDE_MODELS
+            } else {
+                CODEX_MODELS
+            };
+            let model_access: Vec<_> = catalog
+                .into_iter()
+                .filter(|id| {
+                    !self.doc["oauth"]["excluded-models"][&a.provider]
+                        .as_array()
+                        .is_some_and(|rules| rules.iter().any(|rule| rule == id))
+                })
+                .map(|id| ModelAccess {
+                    id: id.to_owned(),
+                    enabled: !self
+                        .disabled_models
+                        .contains(&(a.index.clone(), id.to_owned())),
+                })
+                .collect();
             activity.accounts.push(Identity {
                 cooldowns: Some(
                     if a.name == "codex-night.json" && !self.cleared.contains(&a.index) {
@@ -263,23 +271,12 @@ impl Demo {
                     },
                 ),
                 source_models: Vec::new(),
-                model_access: self.snapshot.known_models[&a.provider]
+                models: model_access
                     .iter()
-                    .filter(|id| {
-                        !self
-                            .snapshot
-                            .oauth_models
-                            .iter()
-                            .any(|p| p.provider.name() == a.provider && excluded(&p.excluded, id))
-                    })
-                    .map(|id| ModelAccess {
-                        id: id.clone(),
-                        enabled: !self
-                            .disabled_models
-                            .contains(&(a.index.clone(), id.clone())),
-                    })
+                    .filter(|m| m.enabled)
+                    .map(|m| m.id.clone())
                     .collect(),
-                models: Vec::new(),
+                model_access,
                 auth_index: a.index.clone(),
                 identity: a.identity.clone(),
                 name: a.name.clone(),
@@ -418,44 +415,6 @@ impl Demo {
             }
         }
         notes
-    }
-
-    fn models(&self) -> Vec<String> {
-        let oauth = self.catalog.oauth_models();
-        let mut ids = Vec::new();
-        for (provider, base) in [
-            (Provider::Claude, CLAUDE_MODELS),
-            (Provider::Codex, CODEX_MODELS),
-        ] {
-            if !self
-                .files
-                .iter()
-                .any(|f| f.provider == provider.name() && !f.disabled)
-            {
-                continue;
-            }
-            let Some(models) = oauth.iter().find(|m| m.provider == provider) else {
-                continue;
-            };
-            ids.extend(
-                base.iter()
-                    .filter(|m| !excluded(&models.excluded, m))
-                    .map(|m| m.to_string()),
-            );
-            ids.extend(models.aliases.iter().map(|a| a.alias.clone()));
-        }
-        for group in self.catalog.providers().iter().filter(|g| g.enabled()) {
-            ids.extend(group.models.iter().map(|m| {
-                if m.alias.is_empty() {
-                    m.name.clone()
-                } else {
-                    m.alias.clone()
-                }
-            }));
-        }
-        ids.sort();
-        ids.dedup();
-        ids
     }
 
     fn handle(&mut self, command: Command) {
@@ -845,10 +804,9 @@ mod tests {
         );
         let issues: Vec<bool> = s.providers.iter().map(|g| g.issue.is_some()).collect();
         assert_eq!(issues, [false, true, false, false]);
-        assert!(s.models.contains(&"opus".to_string()));
-        assert!(s.models.contains(&"llama".to_string()));
-        assert!(!s.models.contains(&"gpt-5-mini".to_string()));
         assert!(s.message.contains("Kept claude order"), "{}", s.message);
+        let codex = s.activity.identity("codex-dev.json").unwrap();
+        assert!(codex.model_access.iter().all(|m| m.id != "gpt-5-mini"));
     }
 
     #[test]

@@ -7,27 +7,19 @@ const SHOWN_TAIL: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldId {
-    Search,
     Name,
     Url,
     Key(usize),
     Confirm,
-    Model,
-    Alias,
-    Exclude,
 }
 
 impl FieldId {
     fn element(self) -> ElementId {
         match self {
-            FieldId::Search => "field-search".into(),
             FieldId::Name => "field-name".into(),
             FieldId::Url => "field-url".into(),
             FieldId::Key(index) => ("field-key", index).into(),
             FieldId::Confirm => "field-confirm".into(),
-            FieldId::Model => "field-model".into(),
-            FieldId::Alias => "field-alias".into(),
-            FieldId::Exclude => "field-exclude".into(),
         }
     }
 }
@@ -121,10 +113,6 @@ impl TextField {
         &self.buffer.text
     }
 
-    pub fn insert(&mut self, text: &str) {
-        self.buffer.insert(text);
-    }
-
     pub fn clear(&mut self) {
         self.buffer.clear();
     }
@@ -179,9 +167,9 @@ impl TextField {
                         .bg(paint(VIOLET)),
                 )
             })
-            .on_key_down(cx.listener(move |v, event: &KeyDownEvent, window, cx| {
-                v.field_key(id, event, window, cx)
-            }))
+            .on_key_down(
+                cx.listener(move |v, event: &KeyDownEvent, _, cx| v.field_key(id, event, cx)),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _, window, cx| {
@@ -200,13 +188,7 @@ impl Relay {
         cx.notify();
     }
 
-    fn field_key(
-        &mut self,
-        id: FieldId,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Relay>,
-    ) {
+    fn field_key(&mut self, id: FieldId, event: &KeyDownEvent, cx: &mut Context<Relay>) {
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
         let Some(field) = self.field_mut(id) else {
             return;
@@ -214,7 +196,7 @@ impl Relay {
         match field.buffer.key(&event.keystroke, || clipboard) {
             Key::Submit => {
                 cx.stop_propagation();
-                self.submit(id, window, cx);
+                self.submit(id, cx);
             }
             Key::Handled => cx.stop_propagation(),
             Key::Ignored => {}

@@ -20,13 +20,13 @@ The build signs the app locally. This preview has no notarized installer. The ap
 1. Open **Settings** with Command-comma. Select **Start proxy**.
 2. In **Accounts**, select **Add Claude** or **Add Codex**. Complete sign-in in your browser.
 3. In **Settings**, select **Copy URL** and set your client's base URL. The default is `http://127.0.0.1:18327/v1`. Select **Copy client key** and paste the key into your client's secret settings.
-4. In **Models**, select **Copy model IDs** to find and copy a model ID. Type to filter the list. Press Escape to clear the filter.
+4. Select a model in your client. For the available IDs, use the authenticated `GET /v1/models` endpoint.
 
 Closing the window leaves the proxy running. Use the menu bar icon to reopen Relay. Press Command-Q to stop the proxy and quit.
 
 ## Manage accounts and models
 
-Use Command-1 through Command-4 for **Overview**, **Accounts**, **Models**, and **Live routing**. The sidebar shows whether the proxy runs. In **Settings**, choose **System**, **Light**, or **Dark**. System follows macOS by default.
+Use Command-1 through Command-3 for **Overview**, **Accounts**, and **Live routing**. The sidebar shows whether the proxy runs. In **Settings**, choose **System**, **Light**, or **Dark**. System follows macOS by default.
 
 In **Accounts**, select **All**, **Claude**, **Codex**, **API key**, **Disabled**, **Cooldown**, or **Issues**. Each count includes one card per sign-in or API group. **Claude** includes Claude API groups. **Codex** includes only Codex sign-ins. **Cooldown** includes active timers for a whole account, a key, or a single model. An amber dot beside **Accounts** means an account needs attention or has an active cooldown. Select **Issues** to see these accounts. Click the card to expand or collapse it.
 
@@ -39,8 +39,6 @@ Relay skips health checks for Claude keys that exclude all models with `*`. If e
 - In **Accounts**, select **Add API provider** for Claude or an OpenAI-compatible endpoint. Expand a provider to copy a key or change its settings.
 - Expand an account and select **Models**. For a Claude or Codex sign-in, a switch changes access immediately for that sign-in only. Each switch includes all aliases for that model.
 - For Claude API keys, use the switch under the selected key. All keys in an OpenAI-compatible group share one model list. Start the proxy once to discover default models.
-- In **Models**, select **Enable models**. Choose a provider and turn a model on or off. Start the proxy once to load sign-in models.
-- In **Aliases and exclusions**, enter a model name such as `claude-sonnet-4-5` and an alias such as `sonnet`. Select **Add**, then **Save models**. For OAuth providers, you can also hide a model or a prefix such as `gpt-5-*`.
 
 Restart the proxy to apply API changes. In **Settings**, select **Open demo** to try the controls with simulated traffic and cooldowns. The demo keeps changes in memory, spends no credits, and opens no port. Closing the demo discards its changes. You can also run `open -n dist/Relay.app --args --demo`.
 
@@ -68,15 +66,13 @@ Each account header shows an hour of activity in two-minute intervals. Green mea
 
 Requests, reported total tokens, and success rate cover a labeled process window, up to the last hour and 4096 attempts across the launcher. Retries count as separate attempts. The local history refreshes every five seconds without quota calls. It resets when the launcher stops. Relay does not retain prompts, headers, client keys, response bodies, or error bodies in this history. In-flight requests are not shown.
 
-A local cooldown delays retries for one model or all models on one account. **Accounts**, **Live routing**, and **Models** show the scope and time left. A missing or stale snapshot cannot confirm that a timer is active. Expand the account and confirm **Clear local cooldown** to clear all local timers for that account or key. Relay can retry immediately. Provider limits still apply. This action spends no credit. Check for remaining timers after the next poll.
+A local cooldown delays retries for one model or all models on one account. **Accounts** and **Live routing** show the scope and time left. A missing or stale snapshot cannot confirm that a timer is active. Expand the account and confirm **Clear local cooldown** to clear all local timers for that account or key. Relay can retry immediately. Provider limits still apply. This action spends no credit. Check for remaining timers after the next poll.
 
 Expand an account to edit its label or priority, relink, delete, or check it. Delete requires the exact displayed account file name. Relink opens the provider sign-in flow. Use the same provider account. **Check all accounts** checks enabled OAuth accounts and API keys, shows progress and individual results, and counts disabled entries. Checks run one at a time with request timeouts. Duplicate runs are blocked. This action sends no generation requests and does not change priorities or redeem resets. API checks use the configured endpoint's models route. Redirects and remote private-network destinations are blocked. An explicitly configured loopback endpoint is allowed.
 
 Quota checks also look for provider-issued reset credits. Codex uses its rate-limit-reset-credit API. Claude uses reported `cedar_ember` grants. Billing balances are never counted as reset credits. Redemption requires confirmation of the displayed account and specific credit. Relay checks fresh identity and availability, uses a stable retry identifier, and clears only that account's proxy cooldown after a confirmed reset. Claude redemption requires that sign-in's SDK organization identity. When data is unavailable, the app shows unknown. The official Claude Usage page opens only after account confirmation. Verify the browser account before using a reset there.
 
 Turn a model back on with the same switch, even after a restart. Relay preserves aliases and existing exclusion rules. Conflicting provider rules can prevent edits. API changes require the current configuration revision and an exclusive lock.
-
-Switches on the **Models** page are per provider. Save while stopped, then start to apply. Off hides the model and its aliases. **Off · turn on** restores stored alias options. Claude API key overrides get the same exclusions. Existing exclusion patterns remain in effect and can prevent re-enabling a model. Account-specific OAuth model exclusion overrides must be removed before using provider switches. Conflicting saves and starts fail closed. All writes use the existing revision, private-file and exclusive-lock checks. The demo uses memory-only samples for these controls, checks, and resets.
 
 ## Local data
 

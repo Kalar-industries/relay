@@ -337,9 +337,6 @@ impl Relay {
                 }
             }
         }
-        if mine(self.models.request) {
-            self.models.settled(&edited.result, &self.state);
-        }
     }
 
     pub fn editor_view(&self, window: &Window, cx: &Context<Self>) -> Div {

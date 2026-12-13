@@ -2,7 +2,6 @@ mod accounts;
 mod dashboard;
 mod editor;
 mod field;
-mod models;
 mod routing;
 mod ui;
 mod worker;
@@ -17,14 +16,13 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, menu::MenuEvent};
 
 use editor::{Confirm, Editor};
 use field::{FieldId, TextField};
-use models::ModelsDraft;
 use ui::*;
 use worker::{Command, Edit, Mode, Snapshot};
 
 actions!(
     relay,
     [
-        Quit, Hide, Routing, Settings, Refresh, Overview, Accounts, Models, FocusNext, FocusPrev
+        Quit, Hide, Routing, Settings, Refresh, Overview, Accounts, FocusNext, FocusPrev
     ]
 );
 
@@ -32,7 +30,6 @@ actions!(
 enum Page {
     Overview,
     Accounts,
-    Models,
     Routing,
     Settings,
 }
@@ -42,7 +39,6 @@ impl Page {
         match self {
             Self::Overview => "Overview",
             Self::Accounts => "Accounts",
-            Self::Models => "Models",
             Self::Routing => "Live routing",
             Self::Settings => "Settings",
         }
@@ -68,14 +64,12 @@ struct Relay {
     paused: Option<(Snapshot, chrono::DateTime<chrono::Utc>)>,
     pulse: Option<(chrono::DateTime<chrono::Utc>, std::time::Instant)>,
     focus: FocusHandle,
-    search: TextField,
     notice: Option<String>,
     filter: Filter,
     account_scroll: ScrollHandle,
     expanded: HashSet<String>,
     editor: Option<Editor>,
     confirm: Option<Confirm>,
-    models: ModelsDraft,
     next_request: u64,
     _tray: Option<TrayIcon>,
 }
@@ -196,12 +190,10 @@ impl Relay {
         self.state = state;
         self.notice = None;
         self.settle_edits();
-        self.models.sync(&self.state);
     }
 
     fn field_mut(&mut self, id: FieldId) -> Option<&mut TextField> {
         match id {
-            FieldId::Search => Some(&mut self.search),
             FieldId::Name => self.editor.as_mut().map(|e| &mut e.name),
             FieldId::Url => self.editor.as_mut().map(|e| &mut e.url),
             FieldId::Key(index) => self
@@ -210,27 +202,19 @@ impl Relay {
                 .and_then(|e| e.keys.get_mut(index))
                 .map(|k| &mut k.secret),
             FieldId::Confirm => self.confirm.as_mut().map(|c| &mut c.typed),
-            FieldId::Model => Some(&mut self.models.name),
-            FieldId::Alias => Some(&mut self.models.alias),
-            FieldId::Exclude => Some(&mut self.models.exclude),
         }
     }
 
-    fn submit(&mut self, id: FieldId, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit(&mut self, id: FieldId, cx: &mut Context<Self>) {
         match id {
-            FieldId::Search => {}
             FieldId::Name | FieldId::Url | FieldId::Key(_) => self.save_editor(cx),
             FieldId::Confirm => self.confirm_delete(cx),
-            FieldId::Model | FieldId::Alias => self.add_alias(window, cx),
-            FieldId::Exclude => self.add_excluded(window, cx),
         }
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor.is_some() || self.confirm.is_some() {
             self.close_forms(window, cx);
-        } else if self.page == Page::Models {
-            self.search.clear();
         }
         self.focus.focus(window, cx);
         cx.notify();
@@ -260,7 +244,6 @@ impl Relay {
                 [
                     Page::Overview,
                     Page::Accounts,
-                    Page::Models,
                     Page::Routing,
                     Page::Settings,
                 ]
@@ -326,7 +309,7 @@ impl Relay {
         let note = if self.state.demo {
             "Demo changes stay in this window. No port opens and no keys are copied."
         } else if on {
-            "Stopping disconnects clients. Stop before changing API providers or models."
+            "Stopping disconnects clients. Stop before changing API providers or their models."
         } else {
             "Start the proxy to connect clients and load sign-ins."
         };
@@ -472,7 +455,6 @@ impl Relay {
                 self.priority_card(cx).into_any_element(),
                 self.accounts_view(cx).into_any_element(),
             ],
-            Page::Models => self.models_view(window, cx),
         }
     }
 }
@@ -510,28 +492,12 @@ impl Render for Relay {
             .on_action(
                 cx.listener(|v, _: &Accounts, window, cx| v.navigate(Page::Accounts, window, cx)),
             )
-            .on_action(
-                cx.listener(|v, _: &Models, window, cx| v.navigate(Page::Models, window, cx)),
-            )
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrev, window, cx| window.focus_prev(cx)))
             .on_key_down(cx.listener(|v, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 if key.key == "escape" {
-                    return v.escape(window, cx);
-                }
-                let typing = !key.modifiers.platform && !key.modifiers.control;
-                if v.page == Page::Models
-                    && v.models.pane == models::Pane::Clients
-                    && v.editor.is_none()
-                    && typing
-                    && key.key != "enter"
-                    && key.key != "space"
-                    && let Some(typed) = &key.key_char
-                {
-                    v.search.insert(typed);
-                    v.search.focus.focus(window, cx);
-                    cx.notify();
+                    v.escape(window, cx);
                 }
             }))
             .child(self.sidebar(cx))
@@ -557,7 +523,7 @@ impl Render for Relay {
                                     cx,
                                 ))
                             })
-                            .when(matches!(self.page, Page::Accounts | Page::Models), |d| {
+                            .when(self.page == Page::Accounts, |d| {
                                 d.child(button(
                                     "refresh",
                                     if self.state.busy {
@@ -640,9 +606,8 @@ fn main() {
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-1", Overview, None),
             KeyBinding::new("cmd-2", Accounts, None),
-            KeyBinding::new("cmd-3", Models, None),
             KeyBinding::new("cmd-r", Refresh, None),
-            KeyBinding::new("cmd-4", Routing, None),
+            KeyBinding::new("cmd-3", Routing, None),
             KeyBinding::new("cmd-,", Settings, None),
             KeyBinding::new("cmd-w", Hide, None),
             KeyBinding::new("tab", FocusNext, None),
@@ -659,7 +624,6 @@ fn main() {
             Menu::new("View").items([
                 MenuItem::action("Overview", Overview),
                 MenuItem::action("Accounts", Accounts),
-                MenuItem::action("Models", Models),
                 MenuItem::action("Live routing", Routing),
                 MenuItem::action("Settings", Settings),
                 MenuItem::action("Refresh", Refresh),
@@ -745,14 +709,12 @@ fn main() {
                         paused: None,
                         pulse: None,
                         focus,
-                        search: TextField::new(cx, "Type to filter models", 128),
                         notice: None,
                         filter: Filter::All,
                         account_scroll: ScrollHandle::new(),
                         expanded: HashSet::new(),
                         editor: None,
                         confirm: None,
-                        models: ModelsDraft::new(cx),
                         next_request: 0,
                         _tray: if demo { None } else { tray() },
                     }

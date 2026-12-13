@@ -41,8 +41,7 @@ use providers::{Catalog, Rejected};
 pub use health::{Availability, Check, Health, short_time};
 pub use priority::Provider;
 pub use providers::{
-    Alias, DisabledReason, Edit, Endpoint, GroupDraft, KeyDraft, Kind, ModelAccess, OAuthModels,
-    ProviderGroup, Secret,
+    DisabledReason, Edit, Endpoint, GroupDraft, KeyDraft, Kind, ModelAccess, ProviderGroup, Secret,
 };
 
 pub const PORT: u16 = 18327;
@@ -114,10 +113,8 @@ pub struct Snapshot {
     pub theme: Theme,
     pub accounts: Vec<Account>,
     pub providers: Vec<ProviderGroup>,
-    pub oauth_models: Vec<OAuthModels>,
     pub config_error: Option<String>,
     pub revision: u64,
-    pub models: Vec<String>,
     pub message: String,
     pub error: bool,
     pub edited: Option<Edited>,
@@ -533,7 +530,6 @@ impl Worker {
         }
         self.snapshot.running = false;
         self.snapshot.accounts.clear();
-        self.snapshot.models.clear();
         self.snapshot.activity = Activity::default();
         self.snapshot.activity_error = None;
         self.snapshot.checks.clear();
@@ -552,7 +548,6 @@ impl Worker {
         self.server = None;
         self.snapshot.running = false;
         self.snapshot.accounts.clear();
-        self.snapshot.models.clear();
         self.snapshot.activity = Activity::default();
         self.snapshot.activity_error = None;
         self.snapshot.checks.clear();
@@ -627,12 +622,9 @@ impl Worker {
         }
         let mut notes = Vec::new();
         let mut error = false;
-        match api.models().await {
-            Ok(models) => self.snapshot.models = models,
-            Err(e) => {
-                notes.push(self.api_failed("Models", e));
-                error = true;
-            }
+        if let Err(e) = api.models().await {
+            notes.push(self.api_failed("Client model list", e));
+            error = true;
         }
         if rebalance {
             let mut patched = false;
@@ -787,7 +779,6 @@ impl Worker {
             }
         };
         self.snapshot.providers = self.catalog.providers();
-        self.snapshot.oauth_models = self.catalog.oauth_models();
         self.snapshot.revision = self.catalog.revision();
     }
 
@@ -823,16 +814,6 @@ impl Worker {
         let doc = self.current_config()?;
         if !self.catalog.is_current(&doc, revision) {
             return Err(STALE.into());
-        }
-        if let Edit::ToggleModel {
-            key: None,
-            group: None,
-            provider,
-            enabled: false,
-            ..
-        } = edit
-        {
-            files::check_oauth_model_overrides(&paths, *provider)?;
         }
         let (next, summary) = edit::apply(&self.catalog, &doc, edit)?;
         let raw = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
@@ -1477,6 +1458,21 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn published(paths: &Paths) -> Vec<String> {
+        let secrets = files::prepare(paths).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                Api::new(paths.port, secrets.client_key, secrets.management_key)
+                    .unwrap()
+                    .models()
+                    .await
+                    .unwrap()
+            })
+    }
+
     fn real_launcher() -> PathBuf {
         PathBuf::from(std::env::var("RELAY_LAUNCHER").expect("RELAY_LAUNCHER"))
     }
@@ -1505,9 +1501,8 @@ mod tests {
                 enabled: !enable
             }));
             let switch = Edit::ToggleModel {
-                group: Some(group.id.clone()),
+                group: group.id.clone(),
                 key: Some(key.id.clone()),
-                provider: Provider::Claude,
                 model: "target".into(),
                 enabled: enable,
             };
@@ -1577,7 +1572,7 @@ mod tests {
         commands.send(Command::Start).unwrap();
         let restored = settled(&snapshots, "restart");
         assert!(
-            restored.models.iter().any(|m| m == "legacy-local"),
+            published(&paths).iter().any(|m| m == "legacy-local"),
             "{restored:?}"
         );
         assert_eq!(restored.check_targets(None).0.len(), 1);
@@ -1721,13 +1716,21 @@ mod tests {
     fn real_launcher_serves_saved_models_and_rejects_live_writes() {
         let root = temp_root("models");
         let paths = temp_paths(&root, real_launcher());
+        files::prepare(&paths).unwrap();
+        let mut doc = config(&paths);
+        doc["api-keys"] = json!({"openai-compatibility":[{
+            "name":"Gateway","base-url":"http://127.0.0.1:9/v1",
+            "keys":[{"api-key":OPENAI}],"models":[{"name":"llama3.1:8b","alias":"llama-local"}]
+        }]});
+        doc[providers::PARKED] = json!({"claude":[{
+            "name":"Parked","keys":[{"api-key":CLAUDE_A}],"models":[{"name":"claude-x","alias":"parked-alias"}]
+        }]});
+        doc["oauth"]["model-alias"] = json!({"claude":[{"name":"claude-opus-4-5","alias":"opus"}]});
+        doc["oauth"]["excluded-models"] = json!({"claude":["claude-3-*"]});
+        std::fs::write(paths.config(), doc.to_string()).unwrap();
         let (commands, snapshots, handle) =
             spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
-        let mut state = settled(&snapshots, "initial");
-        let alias = |name: &str, alias: &str| Alias {
-            name: name.into(),
-            alias: alias.into(),
-        };
+        settled(&snapshots, "initial");
         let mut request = 0;
         let mut apply = |state: &Snapshot, change: Edit| {
             request += 1;
@@ -1743,91 +1746,28 @@ mod tests {
             );
             next
         };
-        state = apply(&state, add_gateway("Gateway"));
-        state = apply(
-            &state,
-            Edit::GroupModels {
-                group: state.providers[0].id.clone(),
-                models: vec![alias("llama3.1:8b", "llama-local")],
-            },
-        );
-        state = apply(
-            &state,
-            Edit::SaveGroup {
-                group: None,
-                draft: GroupDraft {
-                    kind: Kind::Claude,
-                    name: "Parked".into(),
-                    base_url: "https://api.example.com".into(),
-                    keys: vec![KeyDraft::New(Secret::new(CLAUDE_A))],
-                },
-            },
-        );
-        let parked = state
-            .providers
-            .iter()
-            .find(|g| g.name == "Parked")
-            .unwrap()
-            .id
-            .clone();
-        state = apply(
-            &state,
-            Edit::GroupModels {
-                group: parked,
-                models: vec![alias("claude-x", "parked-alias")],
-            },
-        );
-        let parked = state
-            .providers
-            .iter()
-            .find(|g| g.name == "Parked")
-            .unwrap()
-            .id
-            .clone();
-        state = apply(
-            &state,
-            Edit::SetEnabled {
-                group: parked,
-                enabled: false,
-            },
-        );
-        apply(
-            &state,
-            Edit::OAuthModels {
-                provider: Provider::Claude,
-                aliases: vec![alias("claude-opus-4-5", "opus")],
-                excluded: vec!["claude-3-*".into()],
-            },
-        );
-        let doc = config(&paths);
-        assert!(doc["api-keys"].get("claude").is_none());
-        assert_eq!(doc[providers::PARKED]["claude"][0]["name"], "Parked");
-
         let channels = commands.clone();
         channels.send(Command::Start).unwrap();
         let running = settled(&snapshots, "start");
         assert!(running.running && !running.error, "{running:?}");
         assert!(
-            running.models.contains(&"llama-local".to_string()),
+            published(&paths).contains(&"llama-local".to_string()),
             "{running:?}"
         );
-        assert!(!running.models.contains(&"parked-alias".to_string()));
+        assert!(!published(&paths).contains(&"parked-alias".to_string()));
         channels.send(Command::Stop).unwrap();
         let stopped = settled(&snapshots, "stop to toggle");
         let off = apply(
             &stopped,
             Edit::ToggleModel {
                 key: None,
-                group: Some(
-                    stopped
-                        .providers
-                        .iter()
-                        .find(|g| g.name == "Gateway")
-                        .unwrap()
-                        .id
-                        .clone(),
-                ),
-                provider: Provider::Claude,
+                group: stopped
+                    .providers
+                    .iter()
+                    .find(|g| g.name == "Gateway")
+                    .unwrap()
+                    .id
+                    .clone(),
                 model: "llama3.1:8b".into(),
                 enabled: false,
             },
@@ -1835,7 +1775,7 @@ mod tests {
         channels.send(Command::Start).unwrap();
         let hidden = settled(&snapshots, "model off");
         assert!(
-            !hidden.models.contains(&"llama-local".to_string()),
+            !published(&paths).contains(&"llama-local".to_string()),
             "{hidden:?}"
         );
         channels.send(Command::Stop).unwrap();
@@ -1844,15 +1784,13 @@ mod tests {
             &stopped,
             Edit::ToggleModel {
                 key: None,
-                group: Some(
-                    off.providers
-                        .iter()
-                        .find(|g| g.name == "Gateway")
-                        .unwrap()
-                        .id
-                        .clone(),
-                ),
-                provider: Provider::Claude,
+                group: off
+                    .providers
+                    .iter()
+                    .find(|g| g.name == "Gateway")
+                    .unwrap()
+                    .id
+                    .clone(),
                 model: "llama3.1:8b".into(),
                 enabled: true,
             },
@@ -1860,10 +1798,11 @@ mod tests {
         channels.send(Command::Start).unwrap();
         let restored = settled(&snapshots, "model restored");
         assert!(
-            restored.models.contains(&"llama-local".to_string()),
+            published(&paths).contains(&"llama-local".to_string()),
             "{restored:?}"
         );
 
+        assert_eq!(config(&paths), doc);
         let mut raw = std::fs::read(paths.config()).unwrap();
         raw.push(b'\n');
         std::fs::write(paths.config(), raw).unwrap();

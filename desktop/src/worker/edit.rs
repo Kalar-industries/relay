@@ -2,10 +2,9 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
-use super::priority::Provider;
 use super::providers::{
-    self, API_KEYS, Alias, Catalog, DisabledReason, Edit, GroupDraft, GroupSlot, KeyDraft, Kind,
-    PARKED, Place, Secret,
+    self, API_KEYS, Catalog, DisabledReason, Edit, GroupDraft, GroupSlot, KeyDraft, Kind, PARKED,
+    Place, Secret,
 };
 
 const MAX_NAME: usize = 64;
@@ -24,7 +23,6 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
         Edit::ToggleModel {
             key,
             group,
-            provider,
             model,
             enabled,
         } => {
@@ -32,17 +30,19 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
             if model.is_empty() || model.contains(char::is_whitespace) || model.contains('*') {
                 return Err("Use one exact model name".into());
             }
-            if let (Some(group), Some(key)) = (group, key) {
-                let slot = catalog.group(group)?;
+            let slot = catalog.group(group)?;
+            let current = providers::group_at(doc, slot).ok_or(INVALID)?;
+            if providers::disabled_reason(slot, current).is_some() {
+                return Err("Enable this provider first".into());
+            }
+            if let Some(key) = key {
                 let (selected, _) = catalog
                     .key(key)
                     .filter(|(k, _)| k.group == slot && slot.kind == Kind::Claude)
                     .ok_or(INVALID)?;
-                let current = providers::group_at(doc, slot).ok_or(INVALID)?;
-                if providers::disabled_reason(slot, current).is_some()
-                    || current["relay-disabled-models"]
-                        .as_object()
-                        .is_some_and(|m| !m.is_empty())
+                if current["relay-disabled-models"]
+                    .as_object()
+                    .is_some_and(|m| !m.is_empty())
                 {
                     return Err("This group has a provider rule. Review the configuration.".into());
                 }
@@ -79,104 +79,19 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
                 let fields = group_mut(&mut next, slot)?["keys"][selected.index]
                     .as_object_mut()
                     .ok_or(INVALID)?;
-                toggle_model(
-                    fields,
-                    "models",
-                    &model,
-                    *enabled,
-                    false,
-                    Some((inherited, &routes)),
-                )?;
-            } else if let Some(group) = group {
-                let slot = catalog.group(group)?;
-                let group = group_mut(&mut next, slot)?;
-                toggle_model(
-                    group,
-                    "models",
-                    &model,
-                    *enabled,
-                    slot.kind == Kind::OpenAiCompatible,
-                    None,
-                )?;
-                let inherited_base = group
-                    .get("relay-model-exclusion-base")
-                    .and_then(|v| v.get("values"))
-                    .or_else(|| group.get("excluded-models"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let inherited_patterns = group
-                    .get("relay-disabled-models")
-                    .and_then(|v| v.get(&model))
-                    .and_then(|v| v.get("excluded"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                if slot.kind == Kind::Claude
-                    && let Some(keys) = group.get_mut("keys").and_then(Value::as_array_mut)
-                {
-                    for key in keys {
-                        if let Some(fields) = key.as_object_mut() {
-                            if *enabled
-                                && fields
-                                    .get("relay-disabled-models")
-                                    .and_then(|v| v.get(&model))
-                                    .is_none()
-                            {
-                                continue;
-                            }
-                            toggle_model(
-                                fields,
-                                "models",
-                                &model,
-                                *enabled,
-                                false,
-                                Some((&inherited_base, &inherited_patterns)),
-                            )?;
-                        }
-                    }
-                }
+                toggle_model(fields, &model, *enabled, false, Some((inherited, &routes)))?;
             } else {
-                let channel = provider.name();
-                let oauth = next
-                    .as_object_mut()
-                    .ok_or(INVALID)?
-                    .entry("oauth")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .ok_or(INVALID)?;
-                let mut fields = Map::new();
-                for field in [
-                    "model-alias",
-                    "excluded-models",
-                    "relay-disabled-models",
-                    "relay-model-exclusion-base",
-                ] {
-                    if let Some(v) = oauth.get(field).and_then(|v| v.get(channel)) {
-                        fields.insert(field.into(), v.clone());
-                    }
+                if slot.kind != Kind::OpenAiCompatible {
+                    return Err("Select one Claude key".into());
                 }
-                toggle_model(&mut fields, "model-alias", &model, *enabled, true, None)?;
-                for field in [
-                    "model-alias",
-                    "excluded-models",
-                    "relay-disabled-models",
-                    "relay-model-exclusion-base",
-                ] {
-                    if !fields.contains_key(field)
-                        && let Some(section) = oauth.get_mut(field).and_then(Value::as_object_mut)
-                    {
-                        section.remove(channel);
-                    }
+                if !enabled
+                    && !providers::aliases_in(current.get("models"))
+                        .iter()
+                        .any(|m| m.name == model)
+                {
+                    return Err("Model unavailable for this provider".into());
                 }
-                for (field, value) in fields {
-                    oauth
-                        .entry(field)
-                        .or_insert_with(|| json!({}))
-                        .as_object_mut()
-                        .ok_or(INVALID)?
-                        .insert(channel.into(), value);
-                }
+                toggle_model(group_mut(&mut next, slot)?, &model, *enabled, true, None)?;
             }
             format!(
                 "Model {model} {}. Use the switch again to undo.",
@@ -193,19 +108,8 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
             set_enabled(&mut next, catalog.group(group)?, *enabled)?
         }
         Edit::Delete { group, confirm } => delete_group(&mut next, catalog.group(group)?, confirm)?,
-        Edit::GroupModels { group, models } => {
-            group_models(&mut next, catalog.group(group)?, models)?
-        }
-        Edit::OAuthModels {
-            provider,
-            aliases,
-            excluded,
-        } => oauth_models(&mut next, *provider, aliases, excluded)?,
     };
-    if !matches!(
-        edit,
-        Edit::EnableExcluded { .. } | Edit::ToggleModel { group: Some(_), .. }
-    ) {
+    if !matches!(edit, Edit::EnableExcluded { .. } | Edit::ToggleModel { .. }) {
         prune(&mut next);
     }
     providers::check_sections(&next)?;
@@ -514,124 +418,6 @@ fn delete_group(doc: &mut Value, slot: GroupSlot, confirm: &str) -> Result<Strin
     Ok(format!("Deleted {name}"))
 }
 
-fn models_list(
-    old: Option<&Value>,
-    models: &[Alias],
-    alias_required: bool,
-) -> Result<Vec<Value>, String> {
-    let old = old.and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for model in models {
-        let name = plain_text(&model.name, MAX_MODEL, "Model name")?;
-        let alias = plain_text(&model.alias, MAX_MODEL, "Alias")?;
-        if name.is_empty() {
-            return Err("Enter a model name for every alias".into());
-        }
-        if alias_required && name == alias {
-            return Err("Use an alias different from the model name".into());
-        }
-        if alias_required && alias.is_empty() {
-            return Err(format!("Enter an alias for {name}"));
-        }
-        let exposed = if alias.is_empty() { &name } else { &alias };
-        if !seen.insert(exposed.to_lowercase()) {
-            return Err(format!("Alias {exposed} is used twice"));
-        }
-        let mut entry = old
-            .iter()
-            .find(|entry| {
-                let field = |f: &str| entry.get(f).and_then(Value::as_str).map(str::trim);
-                field("name") == Some(name.as_str())
-                    && field("alias").unwrap_or_default() == alias.as_str()
-            })
-            .cloned()
-            .unwrap_or_else(|| {
-                if alias_required {
-                    json!({"fork": true})
-                } else {
-                    json!({})
-                }
-            });
-        entry["name"] = Value::String(name);
-        if alias.is_empty() {
-            if let Some(entry) = entry.as_object_mut() {
-                entry.remove("alias");
-            }
-        } else {
-            entry["alias"] = Value::String(alias);
-        }
-        out.push(entry);
-    }
-    Ok(out)
-}
-
-fn group_models(doc: &mut Value, slot: GroupSlot, models: &[Alias]) -> Result<String, String> {
-    let group = group_mut(doc, slot)?;
-    if group
-        .get("relay-disabled-models")
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty())
-    {
-        return Err("Turn on switched-off models before editing aliases".into());
-    }
-    let list = models_list(group.get("models"), models, false)?;
-    if list.is_empty() {
-        group.remove("models");
-    } else {
-        group.insert("models".into(), Value::Array(list));
-    }
-    let name = providers::display_name(slot, &Value::Object(group.clone()));
-    Ok(format!("Saved models for {name}"))
-}
-
-fn oauth_models(
-    doc: &mut Value,
-    provider: Provider,
-    aliases: &[Alias],
-    excluded: &[String],
-) -> Result<String, String> {
-    let channel = provider.name();
-    let oauth = doc
-        .get_mut("oauth")
-        .and_then(Value::as_object_mut)
-        .ok_or(INVALID)?;
-    if oauth
-        .get("relay-disabled-models")
-        .and_then(|v| v.get(channel))
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty())
-    {
-        return Err("Turn on switched-off models before editing aliases or exclusions".into());
-    }
-    let list = models_list(
-        oauth.get("model-alias").and_then(|m| m.get(channel)),
-        aliases,
-        true,
-    )?;
-    let mut seen = HashSet::new();
-    let mut patterns = Vec::new();
-    for pattern in excluded {
-        let pattern = plain_text(pattern, MAX_MODEL, "Excluded model")?;
-        if pattern.is_empty() || pattern.contains(char::is_whitespace) {
-            return Err("Excluded models need a name without spaces".into());
-        }
-        if !seen.insert(pattern.to_lowercase()) {
-            return Err(format!("{pattern} is excluded twice"));
-        }
-        patterns.push(Value::String(pattern));
-    }
-    for (section, values) in [("model-alias", list), ("excluded-models", patterns)] {
-        let section = oauth
-            .entry(section)
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or(INVALID)?;
-        section.insert(channel.into(), Value::Array(values));
-    }
-    Ok(format!("Saved {channel} OAuth models"))
-}
-
 fn prune(doc: &mut Value) {
     let Some(root) = doc.as_object_mut() else {
         return;
@@ -641,16 +427,6 @@ fn prune(doc: &mut Value) {
             section.retain(|_, groups| groups.as_array().is_none_or(|g| !g.is_empty()));
             if section.is_empty() {
                 root.remove(name);
-            }
-        }
-    }
-    if let Some(oauth) = root.get_mut("oauth").and_then(Value::as_object_mut) {
-        for name in ["model-alias", "excluded-models"] {
-            if let Some(section) = oauth.get_mut(name).and_then(Value::as_object_mut) {
-                section.retain(|_, list| list.as_array().is_none_or(|l| !l.is_empty()));
-                if section.is_empty() {
-                    oauth.remove(name);
-                }
             }
         }
     }
@@ -670,13 +446,12 @@ fn merged_exclusions(base: &[Value], parked: &Map<String, Value>) -> Result<Vec<
 
 fn toggle_model(
     fields: &mut Map<String, Value>,
-    list_key: &str,
     model: &str,
     enabled: bool,
     remove: bool,
     inherited: Option<(&[Value], &[Value])>,
 ) -> Result<(), String> {
-    let had_models = fields.contains_key(list_key);
+    let had_models = fields.contains_key("models");
     let mut parked = fields
         .get("relay-disabled-models")
         .and_then(Value::as_object)
@@ -691,8 +466,8 @@ fn toggle_model(
                 Value::Array(inherited.map_or_else(Vec::new, |(base, _)| base.to_vec()))
             });
         let mut base = json!({"present":original.is_some(),"null":original==Some(&Value::Null),"values":values});
-        if remove && list_key == "models" {
-            base["models"] = fields.get(list_key).cloned().unwrap_or_default();
+        if remove {
+            base["models"] = fields.get("models").cloned().unwrap_or_default();
         }
         base
     } else {
@@ -709,7 +484,7 @@ fn toggle_model(
         return Err("Model exclusions changed. Review the configuration.".into());
     }
     let mut models = fields
-        .get(list_key)
+        .get("models")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -717,16 +492,6 @@ fn toggle_model(
         let record = parked
             .remove(model)
             .ok_or("Model is not disabled by this switch")?;
-        if list_key == "model-alias"
-            && excluded.iter().filter_map(Value::as_str).any(|p| {
-                p.strip_suffix('*')
-                    .map_or(p == model, |prefix| model.starts_with(prefix))
-            })
-        {
-            return Err(
-                "An existing exclusion still hides this model. Remove that exclusion first.".into(),
-            );
-        }
         let saved = record["models"].as_array().ok_or(INVALID)?;
         for entry in saved {
             let route = entry.get("alias").or_else(|| entry.get("name"));
@@ -769,7 +534,7 @@ fn toggle_model(
         models.sort_by_key(|m| original.iter().position(|entry| entry == m));
     }
     if remove && (had_models || !models.is_empty()) {
-        fields.insert(list_key.into(), Value::Array(models));
+        fields.insert("models".into(), Value::Array(models));
     }
     if parked.is_empty() {
         if base["null"] == true {
@@ -863,9 +628,8 @@ mod tests {
         group["disabled"] = json!(false);
         group["models"] = json!([{"name":"one","alias":"a","extra":42},{"name":"two","alias":"b"},{"name":"one","alias":"c"}]);
         let switch = |catalog: &Catalog, key: Option<String>, enabled| Edit::ToggleModel {
-            group: Some(catalog.providers()[1].id.clone()),
+            group: catalog.providers()[1].id.clone(),
             key,
-            provider: Provider::Claude,
             model: "one".into(),
             enabled,
         };
@@ -883,54 +647,14 @@ mod tests {
     }
 
     #[test]
-    fn oauth_default_switch_undo_removes_only_its_exclusion() {
-        let doc = fixture();
-        let change = |enabled| Edit::ToggleModel {
-            key: None,
-            group: None,
-            provider: Provider::Codex,
-            model: "gpt-5".into(),
-            enabled,
-        };
-        let (off, _) = apply(&loaded(&doc), &doc, &change(false)).unwrap();
-        assert_eq!(
-            off["oauth"]["excluded-models"]["codex"],
-            json!(["gpt-5-mini", "gpt-5"])
-        );
-        let (on, _) = apply(&loaded(&off), &off, &change(true)).unwrap();
-        assert_eq!(
-            on["oauth"]["excluded-models"],
-            doc["oauth"]["excluded-models"]
-        );
-        let change = |enabled| Edit::ToggleModel {
-            key: None,
-            group: None,
-            provider: Provider::Claude,
-            model: "claude-sonnet".into(),
-            enabled,
-        };
-        let (off, _) = apply(&loaded(&doc), &doc, &change(false)).unwrap();
-        let (on, _) = apply(&loaded(&off), &off, &change(true)).unwrap();
-        assert!(on["oauth"]["excluded-models"].get("claude").is_none());
-    }
-
-    #[test]
     fn multiple_switches_restore_inherited_fields_in_any_order() {
         let mut key = Map::new();
         let inherited = vec![json!("old*")];
         for name in ["first", "second"] {
-            toggle_model(
-                &mut key,
-                "models",
-                name,
-                false,
-                false,
-                Some((&inherited, &[])),
-            )
-            .unwrap();
+            toggle_model(&mut key, name, false, false, Some((&inherited, &[]))).unwrap();
         }
         assert!(!key.contains_key("models"));
-        toggle_model(&mut key, "models", "first", true, false, None).unwrap();
+        toggle_model(&mut key, "first", true, false, None).unwrap();
         assert!(
             key["excluded-models"]
                 .as_array()
@@ -943,33 +667,20 @@ mod tests {
                 .unwrap()
                 .contains(&json!("second"))
         );
-        toggle_model(&mut key, "models", "second", true, false, None).unwrap();
+        toggle_model(&mut key, "second", true, false, None).unwrap();
         assert_eq!(key, Map::new());
     }
 
     #[test]
     fn model_switches_restore_alias_metadata_and_key_overrides() {
-        let mut oauth=serde_json::from_value::<Map<String,Value>>(json!({"model-alias":[{"name":"source","alias":"visible","fork":false,"custom":12}],"excluded-models":["old*"]})).unwrap();
-        let original = oauth.clone();
-        toggle_model(&mut oauth, "model-alias", "source", false, true, None).unwrap();
-        assert_eq!(oauth["model-alias"], json!([]));
-        assert!(
-            oauth["excluded-models"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("visible"))
-        );
-        toggle_model(&mut oauth, "model-alias", "source", true, true, None).unwrap();
-        assert_eq!(oauth["model-alias"], original["model-alias"]);
-        assert_eq!(oauth["excluded-models"], original["excluded-models"]);
         let mut group = serde_json::from_value::<Map<String, Value>>(
             json!({"models":[{"name":"source","alias":"visible","context-length":123}]}),
         )
         .unwrap();
         let models = group["models"].clone();
-        toggle_model(&mut group, "models", "source", false, false, None).unwrap();
+        toggle_model(&mut group, "source", false, false, None).unwrap();
         assert_eq!(group["models"], models);
-        toggle_model(&mut group, "models", "source", true, false, None).unwrap();
+        toggle_model(&mut group, "source", true, false, None).unwrap();
         assert_eq!(group["models"], models);
     }
 
@@ -1312,102 +1023,5 @@ mod tests {
         let (empty, _) = apply(&catalog, &next, &last).unwrap();
         assert!(empty.get("api-keys").is_none());
         assert_eq!(empty["oauth"], doc["oauth"]);
-    }
-
-    #[test]
-    fn model_edits_preserve_extra_fields_and_per_key_overrides() {
-        let doc = fixture();
-        let catalog = loaded(&doc);
-        let (groups, _) = ids(&catalog);
-        let alias = |name: &str, alias: &str| Alias {
-            name: name.into(),
-            alias: alias.into(),
-        };
-        let edit = Edit::GroupModels {
-            group: groups[0].clone(),
-            models: vec![alias("claude-x", "cx"), alias("claude-y", "")],
-        };
-        let (next, _) = apply(&catalog, &doc, &edit).unwrap();
-        let group = &next["api-keys"]["claude"][0];
-        assert_eq!(
-            group["models"],
-            json!([{"name": "claude-x", "alias": "cx", "display-name": "CX"}, {"name": "claude-y"}])
-        );
-        assert_eq!(
-            group["keys"][0]["models"],
-            json!([{"name": "per-key", "alias": "pk"}])
-        );
-
-        let duplicate = Edit::GroupModels {
-            group: groups[0].clone(),
-            models: vec![alias("a", "Same"), alias("b", "same")],
-        };
-        assert_eq!(
-            apply(&catalog, &doc, &duplicate).unwrap_err(),
-            "Alias same is used twice"
-        );
-        let shadow = Edit::GroupModels {
-            group: groups[0].clone(),
-            models: vec![alias("a", "b"), alias("b", "")],
-        };
-        assert!(apply(&catalog, &doc, &shadow).is_err());
-
-        let oauth = Edit::OAuthModels {
-            provider: Provider::Claude,
-            aliases: vec![
-                alias("claude-opus-4-5", "opus"),
-                alias("claude-sonnet-4-5", "sonnet"),
-            ],
-            excluded: vec!["claude-3-*".into()],
-        };
-        let (next, _) = apply(&catalog, &doc, &oauth).unwrap();
-        assert_eq!(
-            next["oauth"]["model-alias"]["claude"],
-            json!([
-                {"name": "claude-opus-4-5", "alias": "opus", "fork": true},
-                {"name": "claude-sonnet-4-5", "alias": "sonnet", "fork": true},
-            ])
-        );
-        assert_eq!(
-            next["oauth"]["excluded-models"]["claude"],
-            json!(["claude-3-*"])
-        );
-        assert_eq!(
-            next["oauth"]["excluded-models"]["codex"],
-            json!(["gpt-5-mini"])
-        );
-        assert_eq!(next["oauth"]["auth-dir"], "/x");
-
-        let cleared = Edit::OAuthModels {
-            provider: Provider::Codex,
-            aliases: vec![],
-            excluded: vec![],
-        };
-        let (next, _) = apply(&catalog, &doc, &cleared).unwrap();
-        assert!(next["oauth"].get("excluded-models").is_none());
-        for bad in [
-            Edit::OAuthModels {
-                provider: Provider::Codex,
-                aliases: vec![alias("same", "same")],
-                excluded: vec![],
-            },
-            Edit::OAuthModels {
-                provider: Provider::Codex,
-                aliases: vec![alias("gpt-5", "")],
-                excluded: vec![],
-            },
-            Edit::OAuthModels {
-                provider: Provider::Codex,
-                aliases: vec![],
-                excluded: vec!["a".into(), "A".into()],
-            },
-            Edit::OAuthModels {
-                provider: Provider::Codex,
-                aliases: vec![],
-                excluded: vec!["two words".into()],
-            },
-        ] {
-            assert!(apply(&catalog, &doc, &bad).is_err(), "{bad:?}");
-        }
     }
 }

@@ -696,9 +696,8 @@ impl Relay {
                         enabled,
                     }),
                     Entry::Api(g) => ModelAction::Api(Edit::ToggleModel {
-                        group: Some(g.id.clone()),
+                        group: g.id.clone(),
                         key: key.cloned(),
-                        provider: Provider::Claude,
                         model,
                         enabled,
                     }),

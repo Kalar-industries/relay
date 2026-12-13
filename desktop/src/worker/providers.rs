@@ -6,8 +6,6 @@ use std::net::IpAddr;
 use reqwest::Url;
 use serde_json::{Value, json};
 
-use super::priority::Provider;
-
 const MASK: &str = "••••";
 const SHOWN_CHARS: usize = 4;
 const MIN_CHARS_FOR_SUFFIX: usize = 12;
@@ -551,7 +549,6 @@ pub struct ProviderGroup {
     pub keys: Vec<KeyView>,
     pub models: Vec<Alias>,
     pub disabled_models: Vec<String>,
-    pub excluded_models: Vec<String>,
     pub headers: usize,
     pub issue: Option<GroupIssue>,
 }
@@ -560,14 +557,6 @@ impl ProviderGroup {
     pub fn enabled(&self) -> bool {
         self.disabled.is_none()
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct OAuthModels {
-    pub disabled_models: Vec<String>,
-    pub provider: Provider,
-    pub aliases: Vec<Alias>,
-    pub excluded: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -589,8 +578,7 @@ pub struct GroupDraft {
 pub enum Edit {
     ToggleModel {
         key: Option<String>,
-        group: Option<String>,
-        provider: Provider,
+        group: String,
         model: String,
         enabled: bool,
     },
@@ -608,15 +596,6 @@ pub enum Edit {
     Delete {
         group: String,
         confirm: String,
-    },
-    GroupModels {
-        group: String,
-        models: Vec<Alias>,
-    },
-    OAuthModels {
-        provider: Provider,
-        aliases: Vec<Alias>,
-        excluded: Vec<String>,
     },
 }
 
@@ -836,40 +815,11 @@ impl Catalog {
                     .collect(),
                 models: aliases_in(group.get("models")),
                 disabled_models: disabled_names(group.get("relay-disabled-models")),
-                excluded_models: group
-                    .get("excluded-models")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect(),
                 headers: group
                     .get("headers")
                     .and_then(Value::as_object)
                     .map_or(0, |h| h.len()),
                 issue: check_group(slot.kind, group).err(),
-            })
-            .collect()
-    }
-
-    pub fn oauth_models(&self) -> Vec<OAuthModels> {
-        Provider::ALL
-            .into_iter()
-            .map(|provider| OAuthModels {
-                disabled_models: disabled_names(
-                    self.sections["disabled-models"].get(provider.name()),
-                ),
-                provider,
-                aliases: aliases_in(self.sections["model-alias"].get(provider.name())),
-                excluded: self.sections["excluded-models"]
-                    .get(provider.name())
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect(),
             })
             .collect()
     }
@@ -1017,13 +967,6 @@ mod tests {
         for secret in [CLAUDE_A, CLAUDE_B, OPENAI, "pw@"] {
             assert!(!shown.contains(secret), "{shown}");
         }
-        assert_eq!(
-            catalog.oauth_models()[0].aliases,
-            [Alias {
-                name: "claude-opus-4-5".into(),
-                alias: "opus".into()
-            }]
-        );
     }
 
     #[test]

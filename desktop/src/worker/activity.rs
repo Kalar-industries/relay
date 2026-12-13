@@ -405,28 +405,13 @@ impl Worker {
                 .iter()
                 .any(|a| !a.disabled && a.auth_index == *index && a.identity == credits.identity)
         });
-        for identity in &self.snapshot.activity.accounts {
-            if !identity.name.is_empty() {
-                let models = self
-                    .snapshot
-                    .known_models
-                    .entry(identity.provider.clone())
-                    .or_default();
-                models.extend(identity.models.iter().cloned());
-                models.sort();
-                models.dedup();
+        for group in &self.snapshot.providers {
+            if group.kind != super::Kind::Claude {
+                continue;
             }
-        }
-        for group in self.snapshot.providers.clone() {
-            let mut choices = Vec::new();
             for key in &group.keys {
                 if let Some(index) = self.snapshot.key_index(&key.id)
-                    && let Some(account) = self
-                        .snapshot
-                        .activity
-                        .accounts
-                        .iter()
-                        .find(|a| a.auth_index == index)
+                    && let Some(account) = self.snapshot.activity.identity(&index)
                 {
                     self.snapshot.known_models.insert(
                         key.id.clone(),
@@ -437,17 +422,8 @@ impl Worker {
                             .cloned()
                             .collect(),
                     );
-                    choices.extend(account.models.iter().cloned());
                 }
             }
-            let models = self
-                .snapshot
-                .known_models
-                .entry(format!("api:{}", group.name))
-                .or_default();
-            models.extend(choices);
-            models.sort();
-            models.dedup();
         }
         for a in &mut self.snapshot.accounts {
             if let Some(i) = self
