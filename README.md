@@ -28,9 +28,13 @@ Closing the window leaves the proxy running. Use the menu bar icon to reopen Rel
 
 Use Command-1 through Command-4 for **Overview**, **Accounts**, **Models**, and **Live routing**. The sidebar shows whether the proxy runs. In **Settings**, choose **System**, **Light**, or **Dark**. System follows macOS by default.
 
-Select **Review issues** on Overview to open the affected accounts. Use the switch on a collapsed account to enable or disable it. OAuth changes apply immediately. An API provider switch affects every key in that group.
+In **Accounts**, select **All**, **Claude**, **Codex**, **API key**, **Disabled**, **Cooldown**, or **Issues**. Each count includes one card per sign-in or API group. **Claude** includes Claude API groups. **Codex** includes only Codex sign-ins. **Cooldown** includes active timers for a whole account, a key, or a single model. Select **Review issues** on Overview to open **Issues**.
+
+Use the switch on a collapsed account to enable or disable it. OAuth changes apply immediately. An API provider switch affects every key in that group.
 
 To change an API provider or model, select **Stop proxy** in Settings. This disconnects clients. Relay never stops them for an edit.
+
+Relay skips health checks for Claude keys that exclude all models with `*`. If every key excludes all models, the group shows **Disabled**. A key inherits the group rules unless it supplies its own list, including an empty list. For a single key with a legacy `*` rule, the switch tells you when enabling removes `*`. Other exclusions stay in place. Relay leaves group-wide rules and multi-key exclusions unchanged.
 
 - In **Accounts**, select **Add API provider** for Claude or an OpenAI-compatible endpoint. Expand a provider to copy a key or change its settings.
 - In **Models**, select **Enable models**. Choose a provider and turn a model on or off. Start the proxy once to load sign-in models.
@@ -44,13 +48,15 @@ Automatic priority is on by default. Relay checks usage every 15 minutes while t
 
 For each provider, Relay puts accounts with the earliest weekly reset first and exhausted accounts last. If usage data is incomplete, Relay keeps the current order for that provider.
 
-Turn off **Automatic priority** to edit values with **+** and **−**. Higher values take precedence. Session affinity can keep an existing session on its current account.
+**Accounts** lists OAuth sign-ins by provider, with the highest applied priority first and disabled sign-ins last. API groups follow in configuration order.
+
+Turn off **Automatic priority** and expand a sign-in to edit values with **+** and **−**. Higher values take precedence. Session affinity can keep an existing session on its current account.
 
 ## Usage, request health, and resets
 
-Overview shows the linked CLIProxyAPI version from the launcher's Go build information. **Check for updates** contacts the official GitHub release API only when selected. It reports the installed and latest stable versions or an error. It never installs an update.
+**Settings** shows the linked CLIProxyAPI SDK version from the launcher's Go build information. **Check for updates** contacts the official GitHub release API only when selected. It reports the installed and latest stable versions or an error. It never installs an update.
 
-Provider summaries separate the last completed request from the predicted next account. The prediction uses current priority. Model support, cooldowns, and session affinity can change the route. Weekly remaining quota, reset time, and estimated percentage points per day use the reported current window. Estimates assume the current window's average rate continues. Missing reset clocks, elapsed resets, and insufficient data stay unknown. The app also shows the five-hour window when reported.
+On **Overview**, **Last used** shows the account for the last completed request. **Likely next** uses current priority to predict the next account. Model support, cooldowns, and session affinity can change the route. Expand a sign-in in **Accounts** for the weekly forecast and reset time. Estimates assume the current window's average rate continues. Missing reset clocks, elapsed resets, and insufficient data stay unknown. The app also shows the five-hour window when reported.
 
 The local T3 hub can read Claude and Codex quota and Codex reset availability. Relay limits the compatibility route to those three provider lookups. Redeem a credit from Relay.
 

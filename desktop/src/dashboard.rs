@@ -15,6 +15,14 @@ fn usable(credit: &Credit, now: DateTime<Utc>) -> bool {
                 .is_ok_and(|t| t > now))
 }
 
+fn account_name(title: &'static str, name: String) -> Div {
+    stack()
+        .min_w_0()
+        .gap(px(2.))
+        .child(bold(title, 12., MUTED))
+        .child(bold(name, 18., INK).truncate())
+}
+
 impl Relay {
     pub fn overview(&self, cx: &Context<Self>) -> Div {
         let now = Utc::now();
@@ -69,7 +77,6 @@ impl Relay {
                 .iter()
                 .rev()
                 .find_map(|s| accounts.iter().copied().find(|a| a.index == s.auth_index));
-            let selected = next.or(last);
             let active = accounts
                 .iter()
                 .filter_map(|a| state.bound(&a.index))
@@ -101,40 +108,15 @@ impl Relay {
             for (title, account) in rows {
                 summary = summary.child(
                     row()
-                        .child(label(title, 12., MUTED).w(px(if same { 130. } else { 82. })))
                         .child(
-                            label(
+                            account_name(
+                                title,
                                 account.map_or("—", |a| a.label.as_str()).to_owned(),
-                                13.,
-                                INK,
                             )
-                            .flex_1()
-                            .truncate(),
+                            .flex_1(),
                         )
                         .when_some(account, |d, a| d.child(self.quota_summary(a, now))),
                 );
-            }
-            if let Some(a) = selected
-                && let Some(u) = &a.health.usage
-                && let Some(at) = a.checked_at
-                && u.resets_at > now
-            {
-                summary = summary.child(label(
-                    format!(
-                        "{} · {} · Resets {}",
-                        if same {
-                            "Weekly"
-                        } else if next.is_some() {
-                            "Likely next"
-                        } else {
-                            "Last used"
-                        },
-                        forecast(u.used_percent, u.resets_at, at),
-                        short_time(u.resets_at)
-                    ),
-                    12.,
-                    MUTED,
-                ));
             }
             Some(summary)
         });
@@ -190,25 +172,18 @@ impl Relay {
                     .children(summaries)
                     .when(!state.providers.is_empty(), |d| {
                         d.child(
-                            section().child(
-                                row()
-                                    .child(bold("API providers", 14., INK))
-                                    .child(label(format!("{api} enabled"), 12., MUTED))
-                                    .when_some(recent_key, |d, s| {
-                                        d.child(
-                                            label(
-                                                format!(
-                                                    "Last used · {}",
-                                                    state.route_name(&s.auth_index)
-                                                ),
-                                                12.,
-                                                INK,
-                                            )
-                                            .flex_1()
-                                            .truncate(),
-                                        )
-                                    }),
-                            ),
+                            section()
+                                .child(row().child(bold("API providers", 15., INK)).child(label(
+                                    format!("{api} enabled"),
+                                    12.,
+                                    MUTED,
+                                )))
+                                .when_some(recent_key, |d, s| {
+                                    d.child(account_name(
+                                        "Last used",
+                                        state.route_name(&s.auth_index),
+                                    ))
+                                }),
                         )
                     })
                     .when(entries.is_empty(), |d| {
@@ -293,7 +268,7 @@ impl Relay {
                     .filter(|r| usable(r, now))
                     .fold(0i64, |n, r| n.saturating_add(r.count))
             });
-        row().child(bold(quota, 12., VIOLET)).child(
+        row().flex_shrink_0().child(bold(quota, 12., VIOLET)).child(
             label(
                 match resets {
                     None => "Resets unknown".into(),

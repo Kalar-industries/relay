@@ -399,11 +399,37 @@ impl Relay {
                     cx,
                 )
             }));
+        let version = if self.state.sdk_version.is_empty() {
+            "unknown"
+        } else {
+            &self.state.sdk_version
+        };
+        let updates = panel()
+            .child(
+                row()
+                    .flex_wrap()
+                    .p(px(18.))
+                    .child(bold("CLIProxyAPI SDK", 16., INK))
+                    .child(label(version.to_owned(), 13., MUTED))
+                    .child(div().flex_1())
+                    .child(button(
+                        "sdk-update",
+                        "Check for updates",
+                        "",
+                        !self.state.busy,
+                        |v, _, cx| v.send(Command::CheckVersion, cx),
+                        cx,
+                    )),
+            )
+            .when_some(self.state.update_result.clone(), |d, result| {
+                d.child(section().child(label(result, 13., INK)))
+            });
         stack()
             .gap(px(16.))
             .flex_shrink_0()
             .child(connection)
             .child(panel().child(appearance))
+            .child(updates)
             .when_some(self.state.config_error.clone(), |d, e| {
                 d.child(notice(e, Tone::Bad))
             })
@@ -433,7 +459,7 @@ impl Render for Relay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         apply_theme(self.state.theme, window.appearance());
         let message = self.notice.as_deref().unwrap_or_else(|| match self.page {
-            Page::Overview => self.state.update_result.as_deref().unwrap_or_default(),
+            Page::Overview => "",
             Page::Settings if self.state.error => &self.state.message,
             page if page == self.feedback_page => &self.state.message,
             _ => "",
@@ -499,21 +525,6 @@ impl Render for Relay {
                             .pb(px(17.))
                             .child(bold(self.page.title(), 27., INK))
                             .child(div().flex_1())
-                            .when(self.page == Page::Overview, |d| {
-                                d.child(label(
-                                    format!("Core {}", self.state.sdk_version),
-                                    12.,
-                                    MUTED,
-                                ))
-                                .child(button(
-                                    "sdk-update",
-                                    "Check for updates",
-                                    "",
-                                    !self.state.busy,
-                                    |v, _, cx| v.send(Command::CheckVersion, cx),
-                                    cx,
-                                ))
-                            })
                             .when(self.page == Page::Accounts, |d| {
                                 d.child(button(
                                     "check-all",
