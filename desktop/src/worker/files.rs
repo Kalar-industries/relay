@@ -140,6 +140,18 @@ pub fn config_document(paths: &Paths, secrets: &Secrets) -> Value {
     })
 }
 
+pub fn configured_port(paths: &Paths) -> Result<u16, String> {
+    let Some(raw) = read_private(&paths.config())? else {
+        return Ok(paths.port);
+    };
+    let doc: Value = serde_json::from_slice(&raw).map_err(|_| "Invalid Relay configuration")?;
+    doc.pointer("/server/port")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|p| *p > 0)
+        .ok_or_else(|| "Invalid local port".into())
+}
+
 fn parse_config(paths: &Paths, raw: &[u8]) -> Result<Secrets, String> {
     let invalid = || {
         format!(
@@ -147,7 +159,7 @@ fn parse_config(paths: &Paths, raw: &[u8]) -> Result<Secrets, String> {
             paths.config().display()
         )
     };
-    let doc: Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
+    let mut doc: Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
     let text = |pointer: &str| {
         doc.pointer(pointer)
             .and_then(Value::as_str)
@@ -157,7 +169,24 @@ fn parse_config(paths: &Paths, raw: &[u8]) -> Result<Secrets, String> {
         client_key: text("/access/api-keys/0").ok_or_else(invalid)?,
         management_key: text("/management/secret-key").ok_or_else(invalid)?,
     };
-    if doc != config_document(paths, &secrets) {
+    if let Some(section) = doc.get_mut("oauth").and_then(Value::as_object_mut) {
+        section.remove("model-alias");
+        section.remove("excluded-models");
+    }
+    if let Some(section) = doc.get("api-keys") {
+        if section
+            .as_object()
+            .is_none_or(|m| m.len() != 1 || !section["claude"].is_array())
+        {
+            return Err(invalid());
+        }
+        doc.as_object_mut().ok_or_else(invalid)?.remove("api-keys");
+    }
+    let mut expected = config_document(paths, &secrets);
+    if doc["routing"].is_object() {
+        expected["routing"] = doc["routing"].clone();
+    }
+    if doc != expected {
         return Err(invalid());
     }
     Ok(secrets)
@@ -238,6 +267,25 @@ mod tests {
         let again = prepare(&paths).unwrap();
         assert_eq!(again.client_key, first.client_key);
         assert_eq!(again.management_key, first.management_key);
+        fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn migrated_config_preserves_security_boundaries() {
+        let mut paths = temp_paths("migrated");
+        fs::create_dir_all(paths.data.parent().unwrap()).unwrap();
+        let keys = prepare(&paths).unwrap();
+        let mut doc = config_document(&paths, &keys);
+        doc["server"]["port"] = json!(8317);
+        doc["routing"]["retry"] = json!({"request-retry":3});
+        doc["oauth"]["model-alias"] = json!({});
+        doc["api-keys"] = json!({"claude":[]});
+        fs::write(paths.config(), doc.to_string()).unwrap();
+        paths.port = configured_port(&paths).unwrap();
+        assert_eq!(paths.port, 8317);
+        assert_eq!(prepare(&paths).unwrap().client_key, keys.client_key);
+        doc["server"]["host"] = json!("0.0.0.0");
+        assert!(parse_config(&paths, doc.to_string().as_bytes()).is_err());
         fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
     }
 

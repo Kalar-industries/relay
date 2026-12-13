@@ -22,6 +22,7 @@ const (
 )
 
 var policy = map[route]access{
+	{http.MethodPost, "/v8/management/models/refresh"}:     managementAccess,
 	{http.MethodGet, "/v0/management/config"}:              managementAccess,
 	{http.MethodGet, "/v0/management/auth-files"}:          managementAccess,
 	{http.MethodPatch, "/v0/management/auth-files/fields"}: managementAccess,

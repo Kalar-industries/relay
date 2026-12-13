@@ -34,7 +34,7 @@ Turn off **Automatic priority** to edit values with **+** and **−**. Higher va
 
 ## Local data
 
-Relay stores configuration and credentials in `~/Library/Application Support/Relay`. It does not import accounts from other apps. Keep the directory private. Clipboard history can retain copied keys.
+For an existing installation, see [Move accounts to Relay](docs/launcher.md#move-accounts-to-relay). Relay stores configuration and credentials in `~/Library/Application Support/Relay`. It does not import accounts from other apps. Keep the directory private. Clipboard history can retain copied keys.
 
 Keep port 18327 on loopback. The launcher also accepts management traffic on this port. Never forward the raw port to other devices.
 

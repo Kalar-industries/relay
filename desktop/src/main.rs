@@ -13,7 +13,6 @@ const MUTED: u32 = 0x69697e;
 const LINE: u32 = 0xe6e6ef;
 const VIOLET: u32 = 0x6246db;
 const WHITE: u32 = 0xffffff;
-const ENDPOINT: &str = "http://127.0.0.1:18327/v1";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -240,6 +239,12 @@ impl Relay {
     }
     fn hero(&self, cx: &Context<Self>) -> Div {
         let on = self.state.running;
+        let port = if self.state.port == 0 {
+            worker::PORT
+        } else {
+            self.state.port
+        };
+        let endpoint = format!("http://127.0.0.1:{port}/v1");
         let title = if on { "Stop proxy" } else { "Start proxy" };
         stack()
             .relative()
@@ -270,9 +275,9 @@ impl Relay {
                 row()
                     .id("endpoint")
                     .cursor_pointer()
-                    .child(label(ENDPOINT, 14., 0xeeeaff).font_family("Menlo"))
+                    .child(label(endpoint.clone(), 14., 0xeeeaff).font_family("Menlo"))
                     .child(glyph("copy", WHITE))
-                    .on_click(cx.listener(|v, _, _, cx| v.copy(ENDPOINT, cx))),
+                    .on_click(cx.listener(move |v, _, _, cx| v.copy(&endpoint, cx))),
             )
             .child(
                 row()
@@ -707,6 +712,9 @@ fn main() {
             Menu::new("Proxy").items([MenuItem::action("Start or Stop Proxy", ToggleProxy)]),
         ]);
         let (send, rx, join) = worker::spawn();
+        if std::env::args_os().any(|a| a == "--start-proxy") {
+            let _ = send.send(Command::Start);
+        }
         let shutdown = send.clone();
         let mut handle = Some(join);
         cx.on_app_quit(move |_| {

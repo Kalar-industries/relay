@@ -21,7 +21,7 @@ use child::Launcher;
 use files::Paths;
 use priority::{ApplyError, Plan, PriorityWriter, Provider, Window};
 
-const PORT: u16 = 18327;
+pub const PORT: u16 = 18327;
 const CYCLE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +38,7 @@ pub enum Command {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    pub port: u16,
     pub running: bool,
     pub busy: bool,
     pub automatic: bool,
@@ -74,11 +75,13 @@ fn default_paths() -> Result<Paths, String> {
     let dir = exe
         .parent()
         .ok_or("cannot find Relay executable directory")?;
-    Ok(Paths {
+    let mut paths = Paths {
         data: PathBuf::from(home).join("Library/Application Support/Relay"),
         launcher: dir.join("cpa-launcher"),
         port: PORT,
-    })
+    };
+    paths.port = files::configured_port(&paths)?;
+    Ok(paths)
 }
 
 fn spawn_with(
@@ -165,6 +168,7 @@ impl Worker {
     ) -> Worker {
         let automatic = paths.as_ref().map(files::load_automatic).unwrap_or(true);
         let snapshot = Snapshot {
+            port: paths.as_ref().map_or(PORT, |p| p.port),
             automatic,
             message: "Stopped".into(),
             ..Snapshot::default()
@@ -206,14 +210,25 @@ impl Worker {
         self.emit();
         let mut cycle = interval_at(tokio::time::Instant::now() + CYCLE, CYCLE);
         cycle.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut restart = None;
         while self.connected {
             tokio::select! {
                 event = events.recv() => match event {
                     None | Some(Event::Disconnected) | Some(Event::Command(Command::Quit)) => break,
-                    Some(Event::Command(command)) => self.handle(command).await,
+                    Some(Event::Command(command)) => {
+                        if matches!(command,Command::Stop|Command::Start) {restart=None;}
+                        self.handle(command).await;
+                    },
                     Some(Event::LoginFinished(provider, result)) => self.login_finished(provider, result).await,
                 },
-                status = wait_child(&mut self.server) => self.child_exited(status),
+                status = wait_child(&mut self.server) => {
+                    self.child_exited(status);
+                    restart=Some(tokio::time::Instant::now()+Duration::from_secs(5));
+                },
+                _ = tokio::time::sleep_until(restart.unwrap_or_else(tokio::time::Instant::now)), if restart.is_some() => {
+                    restart=None;
+                    self.start().await;
+                },
                 _ = cycle.tick() => {
                     if self.server.is_some() {
                         self.refresh(self.snapshot.automatic).await;

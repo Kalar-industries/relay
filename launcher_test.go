@@ -227,7 +227,10 @@ func TestCORSIsExplicitThroughStreams(t *testing.T) {
 func TestLoadRejectsUnsafeFilesWithoutChangingThem(t *testing.T) {
 	dir := t.TempDir()
 	path, auth := writeConfig(t, dir, []string{clientKey}, adminKey)
-	if err := os.Mkdir(auth, 0755); err != nil {
+	if err := os.Mkdir(auth, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(auth, 0755); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := load(path); err == nil {
@@ -422,4 +425,29 @@ func TestExclusiveAuthDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.Close()
+}
+
+func TestLocalCatalogs(t *testing.T) {
+	root := t.TempDir()
+	if m, err := localCatalogs(root); err != nil || m.Catalog != "embed" || m.CodexCatalog != "embed" {
+		t.Fatal("expected embedded defaults")
+	}
+	dir := privateDir(t, filepath.Join(root, "catalog-sync"))
+	first := filepath.Join(dir, "models.json")
+	second := filepath.Join(dir, "codex_client_models.json")
+	writePrivate(t, first, []byte("{}"))
+	if _, err := localCatalogs(root); err == nil {
+		t.Fatal("accepted incomplete catalog pair")
+	}
+	writePrivate(t, second, []byte("{}"))
+	writePrivate(t, filepath.Join(dir, "devin_models.json"), []byte("{}"))
+	if m, err := localCatalogs(root); err != nil || m.Catalog != first || m.CodexCatalog != second {
+		t.Fatal("expected private local sources")
+	}
+	if err := os.Chmod(second, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localCatalogs(root); err == nil {
+		t.Fatal("accepted shared catalog")
+	}
 }

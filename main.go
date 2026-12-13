@@ -29,9 +29,25 @@ func main() {
 	path := flag.String("config", "", "private config path")
 	local := flag.Bool("local-model", false, "use embedded model catalogs")
 	watch := flag.Bool("exit-on-stdin-close", false, "stop when the desktop app closes its pipe")
+	var m maintenance
+	flag.StringVar(&m.migrateFrom, "migrate-from", "", "copy routing, Claude API keys and model aliases from an old proxy config into -config")
+	flag.BoolVar(&m.importAccounts, "import-accounts", false, "with -migrate-from, move Claude and Codex accounts into Relay")
+	flag.StringVar(&m.returnTo, "return-accounts-to", "", "move Claude and Codex accounts back to the old proxy config's account directory")
+	flag.BoolVar(&m.rotate, "rotate-client-key", false, "replace the client API key in -config")
 	flag.Parse()
 	syscall.Umask(0077)
 	logrus.SetOutput(io.Discard)
+	if m.requested() {
+		if *local || *watch {
+			fmt.Fprintln(os.Stderr, "maintenance flags cannot be combined with -local-model or -exit-on-stdin-close")
+			os.Exit(2)
+		}
+		if err := runMaintenance(*path, m, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	var lifetime io.Reader
 	if *watch {
 		lifetime = os.Stdin
@@ -68,7 +84,10 @@ func run(path string, local bool, lifetime io.Reader) error {
 		return err
 	}
 	if local {
-		snap.cfg.Models = config.ModelCatalogs{Catalog: "embed", CodexCatalog: "embed", DevinCatalog: "embed"}
+		snap.cfg.Models, err = localCatalogs(filepath.Dir(snap.path))
+		if err != nil {
+			return err
+		}
 	}
 	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -132,7 +151,7 @@ func load(path string) (*snapshot, error) {
 	}
 	raw, err := readPrivate(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("config: %w", err)
 	}
 	cfg, err := config.ParseConfigBytes(raw)
 	if err != nil {
@@ -169,7 +188,7 @@ func load(path string) (*snapshot, error) {
 		return nil, err
 	}
 	if err = private(info, true); err != nil {
-		return nil, fmt.Errorf("auth directory %s: %w", cfg.AuthDir, err)
+		return nil, fmt.Errorf("auth directory: %w", err)
 	}
 	return snap, nil
 }
@@ -189,21 +208,29 @@ func (s *snapshot) changed() bool {
 func readPrivate(path string) ([]byte, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, withoutPath(err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, err
+		return nil, withoutPath(err)
 	}
 	if err = private(info, false); err != nil {
-		return nil, fmt.Errorf("config %s: %w", path, err)
+		return nil, err
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
 	if err == nil && len(raw) > maxConfigBytes {
-		err = fmt.Errorf("config %s: larger than %d bytes", path, maxConfigBytes)
+		err = fmt.Errorf("larger than %d bytes", maxConfigBytes)
 	}
-	return raw, err
+	return raw, withoutPath(err)
+}
+
+func withoutPath(err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Err
+	}
+	return err
 }
 
 func private(info os.FileInfo, dir bool) error {
@@ -234,4 +261,25 @@ func (m *managementKey) verify(key string) bool {
 	}
 	m.accepted.Store(&sum)
 	return true
+}
+
+func localCatalogs(root string) (config.ModelCatalogs, error) {
+	models := config.ModelCatalogs{Catalog: "embed", CodexCatalog: "embed", DevinCatalog: "embed"}
+	dir := filepath.Join(root, "catalog-sync")
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return models, nil
+	}
+	if err != nil || private(info, true) != nil {
+		return models, errors.New("catalog-sync must be a private directory")
+	}
+	for name, field := range map[string]*string{"models.json": &models.Catalog, "codex_client_models.json": &models.CodexCatalog, "devin_models.json": &models.DevinCatalog} {
+		path := filepath.Join(dir, name)
+		info, err := os.Lstat(path)
+		if err != nil || private(info, false) != nil {
+			return models, fmt.Errorf("missing or unsafe local catalog: %s", name)
+		}
+		*field = path
+	}
+	return models, nil
 }
