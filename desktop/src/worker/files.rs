@@ -271,6 +271,37 @@ pub fn launcher_ready(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn check_oauth_model_overrides(paths: &Paths, provider: super::Provider) -> Result<(), String> {
+    let entries = match std::fs::read_dir(paths.auth()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("Cannot inspect account model overrides".into()),
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|_| "Cannot inspect account model overrides")?
+            .path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Some(raw) = read_private(&path)? else {
+            continue;
+        };
+        let doc: Value = serde_json::from_slice(&raw).map_err(|_| "Invalid account file")?;
+        if doc["type"].as_str() != Some(provider.name()) || doc["disabled"] == true {
+            continue;
+        }
+        if ["excluded_models", "excluded-models"].iter().any(|key| {
+            doc.get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        }) {
+            return Err("This provider has account-specific model exclusions. Remove those overrides before using provider model switches.".into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

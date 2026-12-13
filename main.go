@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,9 +15,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/sirupsen/logrus"
@@ -26,6 +29,8 @@ import (
 const maxConfigBytes = 4 << 20
 
 func main() {
+	checkUpdate := flag.Bool("check-update", false, "check upstream stable release without installing")
+	version := flag.Bool("version", false, "show linked SDK version without loading settings")
 	path := flag.String("config", "", "private config path")
 	local := flag.Bool("local-model", false, "use embedded model catalogs")
 	watch := flag.Bool("exit-on-stdin-close", false, "stop when the desktop app closes its pipe")
@@ -35,6 +40,19 @@ func main() {
 	flag.StringVar(&m.returnTo, "return-accounts-to", "", "move Claude and Codex accounts back to the old proxy config's account directory")
 	flag.BoolVar(&m.rotate, "rotate-client-key", false, "replace the client API key in -config")
 	flag.Parse()
+	if *version {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"sdk_version": sdkVersion()})
+		return
+	}
+	if *checkUpdate {
+		result, err := (&featureAPI{http: safeClient(false)}).latest(context.Background())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Stable release check failed")
+			os.Exit(1)
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(result)
+		return
+	}
 	syscall.Umask(0077)
 	logrus.SetOutput(io.Discard)
 	if m.requested() {
@@ -99,15 +117,20 @@ func run(path string, local bool, lifetime io.Reader) error {
 			cancel()
 		}()
 	}
+	history := &requestHistory{started: time.Now()}
 	var logins *loginManager
 	option := api.WithEngineConfigurator(func(engine *gin.Engine) {
 		logins = newLoginManager(ctx, engine, loginLifetime)
 		install(engine, snap, logins)
 	})
-	service, err := cliproxy.NewBuilder().WithConfig(snap.cfg).WithConfigPath(runtimePath).WithServerOptions(option).Build()
+	routes := api.WithRouterConfigurator(func(engine *gin.Engine, base *handlers.BaseAPIHandler, _ *config.Config) {
+		installFeatures(engine, snap, base.AuthManager, history)
+	})
+	service, err := cliproxy.NewBuilder().WithConfig(snap.cfg).WithConfigPath(runtimePath).WithServerOptions(option, routes).Build()
 	if err != nil {
 		return err
 	}
+	service.RegisterUsagePlugin(history)
 	err = service.Run(ctx)
 	stopping := ctx.Err() != nil
 	cancel()
@@ -133,6 +156,7 @@ func lockAuthDir(path string) (*os.File, error) {
 }
 
 type snapshot struct {
+	switched   map[string]bool
 	path       string
 	digest     [sha256.Size]byte
 	cfg        *config.Config
@@ -160,7 +184,7 @@ func load(path string) (*snapshot, error) {
 	if cfg.Port < 1 || cfg.Port > 65535 || !filepath.IsAbs(cfg.AuthDir) || cfg.RemoteManagement.SecretKey == "" {
 		return nil, errors.New("require port, absolute auth directory and management secret")
 	}
-	snap := &snapshot{path: path, digest: sha256.Sum256(raw), cfg: cfg, management: &managementKey{hash: []byte(cfg.RemoteManagement.SecretKey)}}
+	snap := &snapshot{switched: modelSwitchProviders(raw), path: path, digest: sha256.Sum256(raw), cfg: cfg, management: &managementKey{hash: []byte(cfg.RemoteManagement.SecretKey)}}
 	for _, key := range cfg.APIKeys {
 		if strings.TrimSpace(key) != key || key == "" {
 			return nil, errors.New("client API keys must be non-empty without surrounding spaces")
@@ -189,6 +213,9 @@ func load(path string) (*snapshot, error) {
 	}
 	if err = private(info, true); err != nil {
 		return nil, fmt.Errorf("auth directory: %w", err)
+	}
+	if err = checkModelOverrides(raw, cfg.AuthDir); err != nil {
+		return nil, err
 	}
 	return snap, nil
 }

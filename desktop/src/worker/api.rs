@@ -198,36 +198,20 @@ impl Api {
         parse_auth_files(&reply)
     }
 
-    pub async fn api_call(
-        &self,
-        auth_index: &str,
-        url: &str,
-        headers: &[(&str, String)],
-    ) -> Result<(i64, String), ApiError> {
-        let header: serde_json::Map<String, Value> = headers
-            .iter()
-            .map(|(name, value)| (name.to_string(), Value::String(value.clone())))
-            .collect();
-        let body = json!({"auth_index": auth_index, "method": "GET", "url": url, "header": header});
-        let reply = self
-            .call(
-                Method::POST,
-                "/v0/management/api-call",
-                Key::Management,
-                Some(body),
-                UPSTREAM_TIMEOUT,
-            )
-            .await?;
-        let status = reply
-            .get("status_code")
-            .and_then(Value::as_i64)
-            .ok_or(ApiError::BadJson)?;
-        let body = reply
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        Ok((status, body))
+    pub async fn relay_get(&self, path: &str) -> Result<Value, ApiError> {
+        self.call(Method::GET, path, Key::Management, None, REQUEST_TIMEOUT)
+            .await
+    }
+
+    pub async fn relay_post(&self, path: &str, body: Value) -> Result<Value, ApiError> {
+        self.call(
+            Method::POST,
+            path,
+            Key::Management,
+            Some(body),
+            UPSTREAM_TIMEOUT,
+        )
+        .await
     }
 
     pub async fn login_url(&self, path: &str) -> Result<(String, String), ApiError> {

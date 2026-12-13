@@ -8,7 +8,7 @@ use super::priority::{Provider, Window};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError {
     NoAuthIndex,
-    NoAccountId,
+    NoUsageAccess,
     Status(i64),
     Unreachable,
     Unrecognized,
@@ -18,7 +18,7 @@ impl fmt::Display for ProbeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ProbeError::NoAuthIndex => f.write_str("no auth index"),
-            ProbeError::NoAccountId => f.write_str("no ChatGPT account id"),
+            ProbeError::NoUsageAccess => f.write_str("no provider usage access"),
             ProbeError::Status(code) => write!(f, "HTTP {code}"),
             ProbeError::Unreachable => f.write_str("usage service unreachable"),
             ProbeError::Unrecognized => f.write_str("usage response not recognized"),
@@ -120,6 +120,13 @@ impl Health {
     }
 
     pub fn quota_text(&self) -> String {
+        if self
+            .usage
+            .as_ref()
+            .is_some_and(|u| u.resets_at <= Utc::now())
+        {
+            return "Reset reached; check quota again".into();
+        }
         match self.quota {
             Check::Ok => "Within the weekly limit".into(),
             Check::Failed(QuotaFailure::Exhausted) => "Weekly limit reached".into(),
@@ -199,7 +206,7 @@ pub fn assess(
         }
         Some(Err(error)) => {
             quota = Check::Unknown(match error {
-                ProbeError::NoAuthIndex | ProbeError::NoAccountId => Unknown::NoUsageAccess,
+                ProbeError::NoAuthIndex | ProbeError::NoUsageAccess => Unknown::NoUsageAccess,
                 ProbeError::Status(429) => Unknown::RateLimited,
                 ProbeError::Status(code) => {
                     Unknown::Upstream(u16::try_from(*code).unwrap_or_default())
@@ -290,7 +297,7 @@ mod tests {
                 Check::Unknown(Unknown::Upstream(502)),
             ),
             (
-                Err(ProbeError::NoAccountId),
+                Err(ProbeError::NoUsageAccess),
                 Check::Ok,
                 Check::Unknown(Unknown::NoUsageAccess),
             ),

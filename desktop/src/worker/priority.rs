@@ -38,13 +38,7 @@ impl Provider {
         }
     }
 
-    pub fn usage_url(self) -> &'static str {
-        match self {
-            Provider::Claude => "https://api.anthropic.com/api/oauth/usage",
-            Provider::Codex => "https://chatgpt.com/backend-api/wham/usage",
-        }
-    }
-
+    #[cfg(test)]
     pub fn usage_headers(
         self,
         account: &AuthFile,
@@ -61,6 +55,36 @@ impl Provider {
                 }
                 _ => Err("no chatgpt_account_id"),
             },
+        }
+    }
+
+    pub fn five_hour(self, data: &Value, now: DateTime<Utc>) -> Result<Window, &'static str> {
+        match self {
+            Provider::Claude => {
+                let w = data.get("five_hour").ok_or("no 5-hour window")?;
+                let used = number(w.get("utilization")).ok_or("no usage")?;
+                let reset = parse_iso(w.get("resets_at").ok_or("no reset")?)?;
+                valid_window(used, reset, now, 18000)
+            }
+            Provider::Codex => {
+                let limits = first(
+                    data,
+                    &["rate_limit", "rate_limits", "rateLimit", "rateLimits"],
+                )
+                .ok_or("no limits")?;
+                for keys in [
+                    ["primary_window", "primaryWindow", "primary"],
+                    ["secondary_window", "secondaryWindow", "secondary"],
+                ] {
+                    if let Some((length, w)) =
+                        first(limits, &keys).and_then(|w| codex_window(w, now))
+                        && (length - 18000.).abs() < 1.
+                    {
+                        return valid_window(w.used_percent, w.resets_at, now, 18000);
+                    }
+                }
+                Err("no 5-hour window")
+            }
         }
     }
 
@@ -102,16 +126,14 @@ pub fn claude_weekly(data: &Value, now: DateTime<Utc>) -> Result<Window, &'stati
     let used = number(window.get("utilization")).ok_or("no weekly usage")?;
     let resets_at = match window.get("resets_at") {
         Some(reset) if !reset.is_null() && reset.as_str() != Some("") => parse_iso(reset)?,
-        _ => now + Duration::seconds(WEEK_SECONDS),
+        _ => return Err("weekly reset unknown"),
     };
     let locked = window
         .get("locked_reason")
         .is_some_and(|reason| !reason.is_null());
-    Ok(Window {
-        used_percent: used,
-        resets_at,
-        exhausted: used >= 100.0 || locked,
-    })
+    let mut window = valid_window(used, resets_at, now, WEEK_SECONDS)?;
+    window.exhausted |= locked;
+    Ok(window)
 }
 
 fn codex_window(window: &Value, now: DateTime<Utc>) -> Option<(f64, Window)> {
@@ -167,14 +189,10 @@ pub fn codex_weekly(data: &Value, now: DateTime<Utc>) -> Result<Window, &'static
         }
     }
     let (length, window) = weekly.ok_or("no weekly window")?;
-    if length < WEEK_SECONDS as f64 {
+    if (length - WEEK_SECONDS as f64).abs() > 1. {
         return Err("no weekly window");
     }
-    let reached = first(limits, &["limit_reached", "limitReached"]) == Some(&Value::Bool(true));
-    Ok(Window {
-        exhausted: window.exhausted || reached,
-        ..window
-    })
+    valid_window(window.used_percent, window.resets_at, now, WEEK_SECONDS)
 }
 
 pub fn target_priorities(
@@ -292,6 +310,26 @@ pub fn plan<'a, E: std::fmt::Display>(
     Plan::Apply { changed, targets }
 }
 
+fn valid_window(
+    used: f64,
+    reset: DateTime<Utc>,
+    now: DateTime<Utc>,
+    seconds: i64,
+) -> Result<Window, &'static str> {
+    if !used.is_finite()
+        || !(0. ..=100.).contains(&used)
+        || reset <= now
+        || reset > now + Duration::seconds(seconds)
+    {
+        return Err("window unknown or expired");
+    }
+    Ok(Window {
+        used_percent: used,
+        resets_at: reset,
+        exhausted: used >= 100.,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -338,15 +376,13 @@ mod tests {
             Utc.with_ymd_and_hms(2026, 12, 15, 8, 0, 0).unwrap()
         );
         assert!(!w.exhausted);
-        let unused = claude_weekly(
-            &json!({"seven_day": {"utilization": 0, "resets_at": null}}),
-            now(),
-        )
-        .unwrap();
-        assert_eq!(unused.resets_at, now() + Duration::days(7));
-        let locked =
-            json!({"seven_day": {"utilization": 3, "resets_at": null, "locked_reason": "x"}});
-        assert!(claude_weekly(&locked, now()).unwrap().exhausted);
+        assert!(
+            claude_weekly(
+                &json!({"seven_day":{"utilization":0,"resets_at":null}}),
+                now()
+            )
+            .is_err()
+        );
         assert!(claude_weekly(&json!({"seven_day": {"utilization": true}}), now()).is_err());
         assert!(claude_weekly(&json!({}), now()).is_err());
     }
@@ -355,16 +391,16 @@ mod tests {
     fn codex_weekly_takes_longest_window_in_either_case() {
         let data = json!({"rate_limit": {
             "primary_window": {"used_percent": 80, "limit_window_seconds": 18000, "reset_after_seconds": 60},
-            "secondary_window": {"used_percent": 30, "limit_window_seconds": 604800, "reset_at": 1_797_000_000}
+            "secondary_window": {"used_percent": 30, "limit_window_seconds": 604800, "reset_at": (now()+Duration::days(2)).timestamp()}
         }});
         let w = codex_weekly(&data, now()).unwrap();
         assert_eq!(w.used_percent, 30.0);
-        assert_eq!(w.resets_at.timestamp(), 1_797_000_000);
+        assert_eq!(w.resets_at, now() + Duration::days(2));
         let camel = json!({"rateLimits": {"limitReached": true,
             "primary": {"usedPercent": 5, "windowMinutes": 10080, "resetAfterSeconds": 3600}}});
         let w = codex_weekly(&camel, now()).unwrap();
         assert_eq!(w.resets_at, now() + Duration::hours(1));
-        assert!(w.exhausted);
+        assert!(!w.exhausted);
         let short = json!({"rate_limit": {"primary_window": {"used_percent": 1, "limit_window_seconds": 18000, "reset_at": 5}}});
         assert!(codex_weekly(&short, now()).is_err());
     }

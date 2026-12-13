@@ -1,4 +1,6 @@
+mod activity;
 mod api;
+pub use activity::{Activity, Credit, Credits, forecast};
 mod child;
 mod demo;
 mod edit;
@@ -12,7 +14,11 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -45,6 +51,23 @@ const CYCLE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    OpenUsage {
+        index: String,
+        identity: String,
+    },
+    CheckVersion,
+    CheckAccounts(Option<String>),
+    AccountAction {
+        index: String,
+        identity: String,
+        action: String,
+        value: String,
+    },
+    Redeem {
+        index: String,
+        identity: String,
+        credit: Credit,
+    },
     Start,
     Stop,
     Refresh,
@@ -63,6 +86,12 @@ pub enum Command {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    pub known_models: HashMap<String, Vec<String>>,
+    pub sdk_version: String,
+    pub activity: Activity,
+    pub activity_error: Option<String>,
+    pub checks: HashMap<String, String>,
+    pub credits: HashMap<String, Credits>,
     pub demo: bool,
     pub port: u16,
     pub running: bool,
@@ -87,6 +116,10 @@ pub struct Edited {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Account {
+    pub index: String,
+    pub identity: String,
+    pub five_hour: Option<Window>,
+    pub checked_at: Option<DateTime<Utc>>,
     pub name: String,
     pub label: String,
     pub provider: String,
@@ -103,6 +136,10 @@ impl Account {
     ) -> Account {
         let (availability, health) = health::assess(file, probe, now);
         Account {
+            index: file.auth_index.clone().unwrap_or_default(),
+            identity: String::new(),
+            five_hour: None,
+            checked_at: probe.map(|_| now),
             name: file.name.clone(),
             label: file.label.clone(),
             provider: file.provider.clone(),
@@ -191,11 +228,18 @@ fn spawn_with(paths: Result<Paths, String>, clipboard: PathBuf) -> Channels {
             };
             let (events_tx, events_rx) = unbounded_channel();
             let forward = events_tx.clone();
+            let check_pending = Arc::new(AtomicBool::new(false));
+            let pending = check_pending.clone();
             let (interrupt, interrupted) = tokio::sync::watch::channel(());
             std::thread::Builder::new()
                 .name("relay-commands".into())
                 .spawn(move || {
                     while let Ok(command) = command_rx.recv() {
+                        if matches!(command, Command::CheckAccounts(_))
+                            && pending.swap(true, Ordering::SeqCst)
+                        {
+                            continue;
+                        }
                         if matches!(command, Command::Stop | Command::Quit) {
                             let _ = interrupt.send(());
                         }
@@ -206,7 +250,14 @@ fn spawn_with(paths: Result<Paths, String>, clipboard: PathBuf) -> Channels {
                     let _ = forward.send(Event::Disconnected);
                 })
                 .expect("spawn command thread");
-            let worker = Worker::new(paths, clipboard, snapshot_tx, events_tx, interrupted);
+            let worker = Worker::new(
+                paths,
+                clipboard,
+                snapshot_tx,
+                events_tx,
+                interrupted,
+                check_pending,
+            );
             runtime.block_on(worker.run(events_rx));
             runtime.shutdown_timeout(Duration::from_secs(2));
         })
@@ -226,6 +277,7 @@ struct Server {
 }
 
 struct Worker {
+    check_pending: Arc<AtomicBool>,
     paths: Result<Paths, String>,
     clipboard: PathBuf,
     catalog: Catalog,
@@ -246,6 +298,7 @@ impl Worker {
         out: mpsc::Sender<Snapshot>,
         events: UnboundedSender<Event>,
         interrupted: tokio::sync::watch::Receiver<()>,
+        check_pending: Arc<AtomicBool>,
     ) -> Worker {
         let automatic = paths.as_ref().map(files::load_automatic).unwrap_or(true);
         let snapshot = Snapshot {
@@ -255,6 +308,7 @@ impl Worker {
             ..Snapshot::default()
         };
         Worker {
+            check_pending,
             paths,
             clipboard,
             catalog: Catalog::default(),
@@ -290,10 +344,24 @@ impl Worker {
     }
 
     async fn run(mut self, mut events: UnboundedReceiver<Event>) {
+        if let Ok(paths) = self.paths()
+            && let Ok(output) = tokio::process::Command::new(&paths.launcher)
+                .arg("-version")
+                .output()
+                .await
+            && let Ok(v) = serde_json::from_slice::<Value>(&output.stdout)
+        {
+            self.snapshot.sdk_version = v["sdk_version"].as_str().unwrap_or("unknown").into();
+        }
         self.load_config();
         self.emit();
         let mut cycle = interval_at(tokio::time::Instant::now() + CYCLE, CYCLE);
         cycle.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut activity = interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        activity.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut restart = None;
         while self.connected {
             tokio::select! {
@@ -313,6 +381,7 @@ impl Worker {
                     restart=None;
                     self.start().await;
                 },
+                _ = activity.tick(), if self.server.is_some() => self.poll_activity().await,
                 _ = cycle.tick() => {
                     if self.server.is_some() {
                         self.refresh(self.snapshot.automatic).await;
@@ -328,6 +397,23 @@ impl Worker {
 
     async fn handle(&mut self, command: Command) {
         match command {
+            Command::OpenUsage { index, identity } => self.open_usage(index, identity).await,
+            Command::CheckVersion => self.check_version().await,
+            Command::CheckAccounts(only) => {
+                self.check_accounts(only).await;
+                self.check_pending.store(false, Ordering::SeqCst);
+            }
+            Command::AccountAction {
+                index,
+                identity,
+                action,
+                value,
+            } => self.account_action(index, identity, action, value).await,
+            Command::Redeem {
+                index,
+                identity,
+                credit,
+            } => self.redeem_credit(index, identity, credit).await,
             Command::Start => self.start().await,
             Command::Stop => {
                 self.interrupted.borrow_and_update();
@@ -393,6 +479,8 @@ impl Worker {
         self.snapshot.running = false;
         self.snapshot.accounts.clear();
         self.snapshot.models.clear();
+        self.snapshot.activity = Activity::default();
+        self.snapshot.credits.clear();
     }
 
     fn child_exited(&mut self, status: Option<std::process::ExitStatus>) {
@@ -408,6 +496,8 @@ impl Worker {
         self.snapshot.running = false;
         self.snapshot.accounts.clear();
         self.snapshot.models.clear();
+        self.snapshot.activity = Activity::default();
+        self.snapshot.credits.clear();
         let status = status
             .map(|s| s.to_string())
             .unwrap_or_else(|| "unknown status".into());
@@ -456,19 +546,22 @@ impl Worker {
             .map_err(|e| self.api_failed("Accounts", e))?;
         let now = Utc::now();
         let mut usage: HashMap<String, Result<Window, ProbeError>> = HashMap::new();
+        let mut short_windows = HashMap::new();
         for account in files.iter().filter(|f| !f.disabled) {
             let Some(provider) = Provider::parse(&account.provider) else {
                 continue;
             };
-            let status = tokio::select! {
-                biased;
-                _ = self.interrupted.changed() => return Ok(("Stopping".into(), false)),
-                status = probe(api, provider, account, now) => status,
+            let Some(status) = self
+                .wait_for_check(probe(api, provider, account, now))
+                .await
+            else {
+                return Ok(("Stopping".into(), false));
             };
             match status {
                 Err(code) => return Err(self.api_failed("Usage", ApiError::Rejected(code))),
-                Ok(result) => {
+                Ok((result, short)) => {
                     usage.insert(account.name.clone(), result);
+                    short_windows.insert(account.name.clone(), short);
                 }
             }
         }
@@ -536,8 +629,13 @@ impl Worker {
         }
         self.snapshot.accounts = files
             .iter()
-            .map(|f| Account::view(f, usage.get(&f.name), now))
+            .map(|f| {
+                let mut a = Account::view(f, usage.get(&f.name), now);
+                a.five_hour = short_windows.get(&f.name).copied().flatten();
+                a
+            })
             .collect();
+        self.poll_activity().await;
         if notes.is_empty() {
             notes.push(format!(
                 "Running on 127.0.0.1:{}",
@@ -664,6 +762,15 @@ impl Worker {
         if !self.catalog.is_current(&doc, revision) {
             return Err(STALE.into());
         }
+        if let Edit::ToggleModel {
+            group: None,
+            provider,
+            enabled: false,
+            ..
+        } = edit
+        {
+            files::check_oauth_model_overrides(&paths, *provider)?;
+        }
         let (next, summary) = edit::apply(&self.catalog, &doc, edit)?;
         let raw = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
         files::check(&paths, &raw)?;
@@ -773,24 +880,32 @@ async fn probe(
     provider: Provider,
     account: &AuthFile,
     now: DateTime<Utc>,
-) -> Result<Result<Window, ProbeError>, u16> {
+) -> Result<(Result<Window, ProbeError>, Option<Window>), u16> {
     let Some(index) = account.auth_index.as_deref() else {
-        return Ok(Err(ProbeError::NoAuthIndex));
+        return Ok((Err(ProbeError::NoAuthIndex), None));
     };
-    let Ok(headers) = provider.usage_headers(account) else {
-        return Ok(Err(ProbeError::NoAccountId));
-    };
-    let body = match api.api_call(index, provider.usage_url(), &headers).await {
+    let reply = match api
+        .relay_post("/relay/probe", json!({"auth_index": index}))
+        .await
+    {
         Err(ApiError::Rejected(code)) => return Err(code),
-        Err(ApiError::BadJson) => return Ok(Err(ProbeError::Unrecognized)),
-        Err(_) => return Ok(Err(ProbeError::Unreachable)),
-        Ok((200, body)) => body,
-        Ok((status, _)) => return Ok(Err(ProbeError::Status(status))),
+        Err(ApiError::BadJson) => return Ok((Err(ProbeError::Unrecognized), None)),
+        Err(_) => return Ok((Err(ProbeError::Unreachable), None)),
+        Ok(reply) => reply,
     };
-    Ok(serde_json::from_str(&body)
-        .ok()
-        .and_then(|data: Value| provider.weekly(&data, now).ok())
-        .ok_or(ProbeError::Unrecognized))
+    if reply["reason"].as_str() == Some("no_usage_access") {
+        return Ok((Err(ProbeError::NoUsageAccess), None));
+    }
+    let code = reply["status_code"].as_i64().unwrap_or(0);
+    if code != 200 {
+        return Ok((Err(ProbeError::Status(code)), None));
+    }
+    Ok((
+        provider
+            .weekly(&reply["body"], now)
+            .map_err(|_| ProbeError::Unrecognized),
+        provider.five_hour(&reply["body"], now).ok(),
+    ))
 }
 
 async fn pbcopy(program: &std::path::Path, text: &str) -> Result<(), String> {
@@ -1464,6 +1579,55 @@ mod tests {
             "{running:?}"
         );
         assert!(!running.models.contains(&"parked-alias".to_string()));
+        channels.send(Command::Stop).unwrap();
+        let stopped = settled(&snapshots, "stop to toggle");
+        let off = apply(
+            &stopped,
+            Edit::ToggleModel {
+                group: Some(
+                    stopped
+                        .providers
+                        .iter()
+                        .find(|g| g.name == "Gateway")
+                        .unwrap()
+                        .id
+                        .clone(),
+                ),
+                provider: Provider::Claude,
+                model: "llama3.1:8b".into(),
+                enabled: false,
+            },
+        );
+        channels.send(Command::Start).unwrap();
+        let hidden = settled(&snapshots, "model off");
+        assert!(
+            !hidden.models.contains(&"llama-local".to_string()),
+            "{hidden:?}"
+        );
+        channels.send(Command::Stop).unwrap();
+        let stopped = settled(&snapshots, "stop to undo");
+        apply(
+            &stopped,
+            Edit::ToggleModel {
+                group: Some(
+                    off.providers
+                        .iter()
+                        .find(|g| g.name == "Gateway")
+                        .unwrap()
+                        .id
+                        .clone(),
+                ),
+                provider: Provider::Claude,
+                model: "llama3.1:8b".into(),
+                enabled: true,
+            },
+        );
+        channels.send(Command::Start).unwrap();
+        let restored = settled(&snapshots, "model restored");
+        assert!(
+            restored.models.contains(&"llama-local".to_string()),
+            "{restored:?}"
+        );
 
         let mut raw = std::fs::read(paths.config()).unwrap();
         raw.push(b'\n');

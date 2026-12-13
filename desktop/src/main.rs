@@ -1,4 +1,5 @@
 mod accounts;
+mod dashboard;
 mod editor;
 mod field;
 mod models;
@@ -384,6 +385,8 @@ impl Relay {
             Page::Overview => vec![
                 self.hero(cx).into_any_element(),
                 self.summary_view(cx).into_any_element(),
+                self.provider_summaries().into_any_element(),
+                self.activity_view(cx).into_any_element(),
             ],
             Page::Accounts => vec![
                 self.priority_card(cx).into_any_element(),

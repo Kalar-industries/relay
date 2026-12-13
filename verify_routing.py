@@ -22,11 +22,19 @@ parser = argparse.ArgumentParser()
 parser.add_argument("binary", type=Path)
 args = parser.parse_args()
 calls = []
+health_calls = []
 
 
 class Upstream(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
+
+    def do_GET(self):
+        health_calls.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"data": []}')
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -217,6 +225,29 @@ with tempfile.TemporaryDirectory(prefix="private-proxy-check-") as temporary:
                 body[:300],
             )
             print("PASS", path, "returned fixture content")
+        for _ in range(30):
+            status, body = request("/relay/requests", management_key)
+            activity = json.loads(body)
+            if len(activity["samples"]) >= 5:
+                break
+            time.sleep(0.1)
+        assert status == 200 and len(activity["samples"]) >= 5, activity
+        assert any(sample["failed"] for sample in activity["samples"])
+        assert any(sample["tokens"] == 2 for sample in activity["samples"])
+        indexes = {account["auth_index"] for account in activity["accounts"]}
+        assert all(sample["auth_index"] in indexes for sample in activity["samples"])
+        assert b"fixture-high" not in body and b"fixture-low" not in body
+        assert request("/relay/requests", client_key)[0] == 401
+        assert request("/v0/management/api-call", management_key, {"url": "http://127.0.0.1"})[0] == 404
+        assert json.loads(request("/relay/version", management_key)[1])["sdk_version"].startswith("v8.")
+        before = len(calls)
+        for account in activity["accounts"]:
+            status, body = request("/relay/probe", management_key, {"auth_index": account["auth_index"], "identity": account["identity"]})
+            assert status == 200 and json.loads(body)["status_code"] == 200
+        assert health_calls and all(path == "/v1/models" for path in health_calls), health_calls
+        assert len(calls) == before
+        assert request("/relay/probe", management_key, {"auth_index": activity["accounts"][0]["auth_index"], "url": "https://example.com"})[0] == 400
+        print("PASS bounded real SDK usage events, API key mapping, version and narrow gate")
         assert not list(root.rglob("error-*.log")), (
             "Disabled request logging wrote an error body"
         )

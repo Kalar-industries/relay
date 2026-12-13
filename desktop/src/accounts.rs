@@ -233,6 +233,7 @@ impl Relay {
                     .flex_wrap()
                     .p(px(18.))
                     .child(bold("All accounts", 16., INK))
+                    .child(button("check-all","Check all accounts","",can_login,|v,_,cx|v.send(Command::CheckAccounts(None),cx),cx))
                     .child(label(entries.len().to_string(), 14., MUTED))
                     .child(div().flex_1())
                     .children([Provider::Claude, Provider::Codex].map(|provider| {
@@ -463,7 +464,8 @@ impl Relay {
                                     d.child(label("Automatic priority sets this.", 12., MUTED))
                                 }),
                         ))
-                        .child(fact("Account file", label(a.name.clone(), 12., MUTED))),
+                        .child(fact("Account file", label(a.name.clone(), 12., MUTED)))
+                        .child(self.oauth_controls(index,a,cx)),
                 )
             })
     }
@@ -478,7 +480,10 @@ impl Relay {
         let editable = self.can_edit();
         let health = match g.issue {
             Some(issue) => issue.to_string(),
-            None => "Relay does not test API keys. The proxy uses them as configured.".into(),
+            None => {
+                "Check sends GET models to this configured endpoint. No generation request is sent."
+                    .into()
+            }
         };
         let enabled = g.enabled;
         stack()
@@ -518,7 +523,12 @@ impl Relay {
                             stack().gap(px(6.)).children(g.keys.iter().enumerate().map(
                                 |(k, key)| {
                                     let id = key.id.clone();
-                                    row()
+                                    stack().gap(px(6.))
+                                    .when_some(self.state.key_index(&key.id),|d,auth_index| {
+                                        let selected=auth_index.clone();
+                                        d.child(self.request_strip(&auth_index)).child(button(("api-check",index*100+k),"Check key","",self.state.running&&!self.state.busy&&g.enabled,move|v,_,cx|v.send(Command::CheckAccounts(Some(selected.clone())),cx),cx)).when_some(self.state.checks.get(&auth_index),|d,n|d.child(label(n.clone(),12.,MUTED)))
+                                    })
+                                    .child(row()
                                         .child(
                                             label(key.masked.clone(), 13., INK)
                                                 .font_family("Menlo"),
@@ -540,7 +550,7 @@ impl Relay {
                                                 v.send(Command::CopyApiKey(id.clone()), cx)
                                             },
                                             cx,
-                                        ))
+                                        )))
                                 },
                             )),
                         ))

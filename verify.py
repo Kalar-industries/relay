@@ -232,6 +232,20 @@ with fixture([client]) as (root, process, port, settings):
         "state": state,
     }.items():
         assert secret.encode() not in output, f"sensitive {label} field in log"
+    activity = json.loads(request(port, "/relay/requests", management)[2])
+    selected = next(a for a in activity["accounts"] if a["name"] == "fixture.json")
+    identity = {"auth_index": selected["auth_index"], "identity": selected["identity"]}
+    assert request(port, "/relay/account", management, method="POST", data={**identity, "identity": "stale", "action": "delete", "confirm": "fixture.json"})[0] == 409
+    assert account.exists()
+    assert request(port, "/relay/account", management, method="POST", data={**identity, "action": "label", "label": "Fixture label"})[0] == 200
+    assert json.loads(account.read_text())["label"] == "Fixture label"
+    assert request(port, "/relay/account", management, method="POST", data={**identity, "action": "enabled", "disabled": False})[0] == 200
+    assert json.loads(account.read_text())["disabled"] is False
+    assert request(port, "/relay/account", management, method="POST", data={**identity, "action": "delete", "confirm": "wrong.json"})[0] == 400
+    assert account.exists()
+    assert request(port, "/relay/account", management, method="POST", data={**identity, "action": "delete", "confirm": "fixture.json"})[0] == 200
+    assert not account.exists()
+    print("PASS account identity checks, label, enable and confirmed single-account delete")
     settings["access"]["api-keys"] = []
     (root / "config.yaml").write_text(json.dumps(settings))
     for delay in (0, 2):

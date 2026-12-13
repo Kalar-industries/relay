@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"crypto/subtle"
+	"encoding/json"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -26,7 +29,13 @@ var policy = map[route]access{
 	{http.MethodGet, "/v0/management/config"}:              managementAccess,
 	{http.MethodGet, "/v0/management/auth-files"}:          managementAccess,
 	{http.MethodPatch, "/v0/management/auth-files/fields"}: managementAccess,
-	{http.MethodPost, "/v0/management/api-call"}:           managementAccess,
+	{http.MethodGet, "/relay/requests"}:                    managementAccess,
+	{http.MethodGet, "/relay/version"}:                     managementAccess,
+	{http.MethodGet, "/relay/update"}:                      managementAccess,
+	{http.MethodPost, "/relay/probe"}:                      managementAccess,
+	{http.MethodPost, "/relay/account"}:                    managementAccess,
+	{http.MethodPost, "/relay/credits"}:                    managementAccess,
+	{http.MethodPost, "/relay/redeem"}:                     managementAccess,
 	{http.MethodGet, "/v0/management/get-auth-status"}:     managementAccess,
 	{http.MethodGet, "/v0/management/anthropic-auth-url"}:  loginAccess,
 	{http.MethodGet, "/v0/management/codex-auth-url"}:      loginAccess,
@@ -99,6 +108,8 @@ func (g *gate) handle(c *gin.Context) {
 		c.AbortWithStatus(http.StatusUnauthorized)
 	case kind != clientAccess && !managementAuthorized(c.Request, g.snap.management):
 		c.AbortWithStatus(http.StatusUnauthorized)
+	case c.Request.Method == http.MethodPatch && c.Request.URL.Path == "/v0/management/auth-files/fields" && !priorityFields(c.Request):
+		c.AbortWithStatus(http.StatusBadRequest)
 	case kind == loginAccess:
 		g.logins.start(c)
 	default:
@@ -212,4 +223,23 @@ func (w *corsWriter) WriteString(s string) (int, error) {
 func (w *corsWriter) Flush() {
 	w.apply()
 	w.ResponseWriter.Flush()
+}
+
+func priorityFields(r *http.Request) bool {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 8193))
+	if err != nil || len(raw) > 8192 {
+		return false
+	}
+	var fields struct {
+		Name     string `json:"name"`
+		Index    string `json:"auth_index"`
+		Priority *int32 `json:"priority"`
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if d.Decode(&fields) != nil || d.Decode(&struct{}{}) != io.EOF || fields.Name == "" || fields.Priority == nil {
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	return true
 }

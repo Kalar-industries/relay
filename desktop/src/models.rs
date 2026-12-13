@@ -18,6 +18,7 @@ pub enum Scope {
 
 pub struct ModelsDraft {
     scope: Scope,
+    scope_name: String,
     aliases: Vec<Alias>,
     excluded: Vec<String>,
     revision: u64,
@@ -33,6 +34,7 @@ impl ModelsDraft {
     pub fn new(cx: &mut App) -> ModelsDraft {
         ModelsDraft {
             scope: Scope::OAuth(Provider::Claude),
+            scope_name: String::new(),
             aliases: Vec::new(),
             excluded: Vec::new(),
             revision: 0,
@@ -56,6 +58,10 @@ impl ModelsDraft {
             Scope::Group(id) => match state.providers.iter().find(|g| &g.id == id) {
                 Some(group) => (group.models.clone(), Vec::new()),
                 None => {
+                    if let Some(g) = state.providers.iter().find(|g| g.name == self.scope_name) {
+                        self.scope = Scope::Group(g.id.clone());
+                        return self.load(state);
+                    }
                     self.scope = Scope::OAuth(Provider::Claude);
                     return self.load(state);
                 }
@@ -103,6 +109,7 @@ fn scope_title(scope: &Scope, state: &Snapshot) -> String {
 
 impl Relay {
     fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.models.scope_name = scope_title(&scope, &self.state);
         self.models.scope = scope;
         self.models.error = None;
         self.models.load(&self.state);
@@ -246,6 +253,73 @@ impl Relay {
             }))
     }
 
+    fn model_switches(&self, cx: &Context<Self>) -> Div {
+        let scope = &self.models.scope;
+        let (mut names, disabled, exclusions) = match scope {
+            Scope::OAuth(provider) => self
+                .state
+                .oauth_models
+                .iter()
+                .find(|m| m.provider == *provider)
+                .map(|m| {
+                    let names = m
+                        .aliases
+                        .iter()
+                        .map(|a| a.name.clone())
+                        .chain(m.excluded.iter().filter(|s| !s.contains('*')).cloned())
+                        .chain(
+                            self.state
+                                .known_models
+                                .get(provider.name())
+                                .into_iter()
+                                .flatten()
+                                .cloned(),
+                        )
+                        .collect::<Vec<_>>();
+                    (names, m.disabled_models.clone(), m.excluded.clone())
+                })
+                .unwrap_or_default(),
+            Scope::Group(id) => self
+                .state
+                .providers
+                .iter()
+                .find(|g| &g.id == id)
+                .map(|g| {
+                    (
+                        g.models
+                            .iter()
+                            .map(|m| m.name.clone())
+                            .chain(
+                                self.state
+                                    .known_models
+                                    .get(&format!("api:{}", g.name))
+                                    .into_iter()
+                                    .flatten()
+                                    .cloned(),
+                            )
+                            .collect(),
+                        g.disabled_models.clone(),
+                        g.excluded_models.clone(),
+                    )
+                })
+                .unwrap_or_default(),
+        };
+        names.extend(disabled.clone());
+        names.sort();
+        names.dedup();
+        section().child(bold("Model switches",14.,INK)).child(label("Changes save while stopped. Off hides the source and its aliases, including key overrides. Switch On to undo.",12.,MUTED))
+            .when(names.is_empty(),|d|d.child(label("Start once to load OAuth models, or add a model below.",12.,MUTED)))
+            .children(names.into_iter().enumerate().map(|(i,name)|{
+                let enabled=!disabled.contains(&name);let scope=scope.clone();let model=name.clone();
+                let excluded=enabled&&exclusions.iter().any(|p|p.strip_suffix('*').map_or(p==&name,|prefix|name.starts_with(prefix)));
+                row().child(label(name,13.,INK).flex_1().truncate()).child(button(("model-switch",i),if excluded{"Off · existing rule"}else if enabled{"On · turn off"}else{"Off · undo"},"",self.can_edit()&&!self.models.dirty&&!excluded,move|v,_,cx|{
+                    let (group,provider)=match &scope{Scope::OAuth(p)=>(None,*p),Scope::Group(id)=>(Some(id.clone()),Provider::Claude)};
+                    let edit=Edit::ToggleModel{group,provider,model:model.clone(),enabled:!enabled};
+                    let request=v.send_edit(edit,v.state.revision,cx);v.models.request=Some(request);
+                },cx))
+            }))
+    }
+
     fn alias_editor(&self, window: &Window, cx: &Context<Self>) -> Div {
         let draft = &self.models;
         let mut scopes = vec![
@@ -290,6 +364,7 @@ impl Relay {
                         }),
                     )),
             )
+            .child(self.model_switches(cx))
             .when(self.state.running, |d| {
                 d.child(section().child(notice(STOP_TO_SAVE, Tone::Warn)))
             })

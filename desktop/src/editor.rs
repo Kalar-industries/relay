@@ -32,6 +32,10 @@ pub struct Editor {
 }
 
 pub struct Confirm {
+    command: Option<crate::worker::Command>,
+    title: String,
+    detail: String,
+    label_edit: bool,
     group: String,
     name: String,
     keys: usize,
@@ -200,6 +204,10 @@ impl Relay {
         let typed = TextField::new(cx, group.name.clone(), MAX_NAME + 32);
         typed.focus.focus(window, cx);
         self.confirm = Some(Confirm {
+            command: None,
+            title: format!("Delete {}?", group.name),
+            detail: String::new(),
+            label_edit: false,
             group: group.id.clone(),
             name: group.name.clone(),
             keys: group.keys.len(),
@@ -212,10 +220,62 @@ impl Relay {
         cx.notify();
     }
 
+    pub fn open_action(
+        &mut self,
+        title: String,
+        detail: String,
+        expected: String,
+        command: crate::worker::Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label_edit =
+            matches!(&command,crate::worker::Command::AccountAction {action,..} if action=="label");
+        let typed = TextField::new(
+            cx,
+            if label_edit {
+                "New account label".into()
+            } else {
+                expected.clone()
+            },
+            256,
+        );
+        typed.focus.focus(window, cx);
+        self.confirm = Some(Confirm {
+            command: Some(command),
+            title,
+            detail,
+            label_edit,
+            group: String::new(),
+            name: expected,
+            keys: 0,
+            typed,
+            revision: self.state.revision,
+            error: None,
+            request: None,
+        });
+        cx.notify();
+    }
+
     pub fn confirm_delete(&mut self, cx: &mut Context<Self>) {
         let Some(confirm) = self.confirm.as_ref() else {
             return;
         };
+        if let Some(mut command) = confirm.command.clone() {
+            if self.state.busy
+                || (!confirm.label_edit && confirm.typed.text().trim() != confirm.name)
+            {
+                return;
+            }
+            if confirm.label_edit
+                && let crate::worker::Command::AccountAction { value, .. } = &mut command
+            {
+                *value = confirm.typed.text().trim().to_string();
+            }
+            self.confirm = None;
+            self.send(command, cx);
+            return;
+        }
         if confirm.typed.text().trim() != confirm.name || !self.can_edit() {
             return;
         }
@@ -410,28 +470,28 @@ impl Relay {
         let Some(confirm) = self.confirm.as_ref() else {
             return div();
         };
-        let matches = confirm.typed.text().trim() == confirm.name;
+        let matches = confirm.label_edit || confirm.typed.text().trim() == confirm.name;
         panel()
             .child(
                 stack()
                     .p(px(18.))
                     .gap(px(8.))
-                    .child(bold(format!("Delete {}?", confirm.name), 16., INK))
+                    .child(bold(confirm.title.clone(),16.,INK))
                     .child(label(
-                        format!(
+                        if confirm.command.is_some() {confirm.detail.clone()} else {format!(
                             "This removes the provider and its {} from Relay's settings. Relay cannot restore deleted keys. To pause it instead, use Disable.",
                             if confirm.keys == 1 { "key".to_string() } else { format!("{} keys", confirm.keys) }
-                        ),
+                        )},
                         13.,
                         MUTED,
                     )),
             )
-            .when(self.state.running, |d| {
+            .when(self.state.running && confirm.command.is_none(), |d| {
                 d.child(section().child(notice(STOP_TO_SAVE, Tone::Warn)))
             })
             .child(
                 section()
-                    .child(label(format!("Type {} to confirm.", confirm.name), 12., MUTED))
+                    .child(label(if confirm.label_edit {"Enter a new label.".into()} else {format!("Type {} to confirm.", confirm.name)}, 12., MUTED))
                     .child(confirm.typed.render(FieldId::Confirm, window, cx))
                     .child(
                         row()
@@ -449,9 +509,9 @@ impl Relay {
                             ))
                             .child(filled(
                                 "confirm-delete",
-                                "Delete provider",
+                                if confirm.command.is_some() {"Confirm"} else {"Delete provider"},
                                 RED,
-                                matches && self.can_edit() && confirm.request.is_none(),
+                                matches && (if confirm.command.is_some() {!self.state.busy} else {self.can_edit()}) && confirm.request.is_none(),
                                 |v, _, cx| v.confirm_delete(cx),
                                 cx,
                             )),

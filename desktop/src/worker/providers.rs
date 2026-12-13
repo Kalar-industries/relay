@@ -409,12 +409,15 @@ pub struct ProviderGroup {
     pub enabled: bool,
     pub keys: Vec<KeyView>,
     pub models: Vec<Alias>,
+    pub disabled_models: Vec<String>,
+    pub excluded_models: Vec<String>,
     pub headers: usize,
     pub issue: Option<GroupIssue>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OAuthModels {
+    pub disabled_models: Vec<String>,
     pub provider: Provider,
     pub aliases: Vec<Alias>,
     pub excluded: Vec<String>,
@@ -437,6 +440,12 @@ pub struct GroupDraft {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
+    ToggleModel {
+        group: Option<String>,
+        provider: Provider,
+        model: String,
+        enabled: bool,
+    },
     SaveGroup {
         group: Option<String>,
         draft: GroupDraft,
@@ -522,6 +531,8 @@ pub fn sections(doc: &Value) -> Value {
         PARKED: get(&format!("/{PARKED}")),
         "model-alias": get("/oauth/model-alias"),
         "excluded-models": get("/oauth/excluded-models"),
+        "disabled-models": get("/oauth/relay-disabled-models"),
+        "model-exclusion-base":get("/oauth/relay-model-exclusion-base"),
     })
 }
 
@@ -670,6 +681,15 @@ impl Catalog {
                     })
                     .collect(),
                 models: aliases_in(group.get("models")),
+                disabled_models: disabled_names(group.get("relay-disabled-models")),
+                excluded_models: group
+                    .get("excluded-models")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
                 headers: group
                     .get("headers")
                     .and_then(Value::as_object)
@@ -683,6 +703,9 @@ impl Catalog {
         Provider::ALL
             .into_iter()
             .map(|provider| OAuthModels {
+                disabled_models: disabled_names(
+                    self.sections["disabled-models"].get(provider.name()),
+                ),
                 provider,
                 aliases: aliases_in(self.sections["model-alias"].get(provider.name())),
                 excluded: self.sections["excluded-models"]
@@ -696,6 +719,13 @@ impl Catalog {
             })
             .collect()
     }
+}
+
+fn disabled_names(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

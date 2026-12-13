@@ -21,6 +21,112 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
         return Err(INVALID.into());
     }
     let summary = match edit {
+        Edit::ToggleModel {
+            group,
+            provider,
+            model,
+            enabled,
+        } => {
+            let model = plain_text(model, MAX_MODEL, "Model")?;
+            if model.is_empty() || model.contains(char::is_whitespace) || model.contains('*') {
+                return Err("Use one exact model name".into());
+            }
+            if let Some(group) = group {
+                let slot = catalog.group(group)?;
+                let group = group_mut(&mut next, slot)?;
+                toggle_model(
+                    group,
+                    "models",
+                    &model,
+                    *enabled,
+                    slot.kind == Kind::OpenAiCompatible,
+                    None,
+                )?;
+                let inherited_base = group
+                    .get("relay-model-exclusion-base")
+                    .and_then(|v| v.get("values"))
+                    .or_else(|| group.get("excluded-models"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let inherited_patterns = group
+                    .get("relay-disabled-models")
+                    .and_then(|v| v.get(&model))
+                    .and_then(|v| v.get("excluded"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if slot.kind == Kind::Claude
+                    && let Some(keys) = group.get_mut("keys").and_then(Value::as_array_mut)
+                {
+                    for key in keys {
+                        if let Some(fields) = key.as_object_mut() {
+                            if *enabled
+                                && fields
+                                    .get("relay-disabled-models")
+                                    .and_then(|v| v.get(&model))
+                                    .is_none()
+                            {
+                                continue;
+                            }
+                            toggle_model(
+                                fields,
+                                "models",
+                                &model,
+                                *enabled,
+                                false,
+                                Some((&inherited_base, &inherited_patterns)),
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                let channel = provider.name();
+                let oauth = next
+                    .as_object_mut()
+                    .ok_or(INVALID)?
+                    .entry("oauth")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or(INVALID)?;
+                let mut fields = Map::new();
+                for field in [
+                    "model-alias",
+                    "excluded-models",
+                    "relay-disabled-models",
+                    "relay-model-exclusion-base",
+                ] {
+                    if let Some(v) = oauth.get(field).and_then(|v| v.get(channel)) {
+                        fields.insert(field.into(), v.clone());
+                    }
+                }
+                toggle_model(&mut fields, "model-alias", &model, *enabled, true, None)?;
+                for field in [
+                    "model-alias",
+                    "excluded-models",
+                    "relay-disabled-models",
+                    "relay-model-exclusion-base",
+                ] {
+                    if !fields.contains_key(field)
+                        && let Some(section) = oauth.get_mut(field).and_then(Value::as_object_mut)
+                    {
+                        section.remove(channel);
+                    }
+                }
+                for (field, value) in fields {
+                    oauth
+                        .entry(field)
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                        .ok_or(INVALID)?
+                        .insert(channel.into(), value);
+                }
+            }
+            format!(
+                "Model {model} {}. Use the switch again to undo.",
+                if *enabled { "enabled" } else { "disabled" }
+            )
+        }
         Edit::SaveGroup { group: None, draft } => add_group(&mut next, draft)?,
         Edit::SaveGroup {
             group: Some(id),
@@ -369,6 +475,13 @@ fn models_list(
 
 fn group_models(doc: &mut Value, slot: GroupSlot, models: &[Alias]) -> Result<String, String> {
     let group = group_mut(doc, slot)?;
+    if group
+        .get("relay-disabled-models")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+    {
+        return Err("Turn on switched-off models before editing aliases".into());
+    }
     let list = models_list(group.get("models"), models, false)?;
     if list.is_empty() {
         group.remove("models");
@@ -390,6 +503,14 @@ fn oauth_models(
         .get_mut("oauth")
         .and_then(Value::as_object_mut)
         .ok_or(INVALID)?;
+    if oauth
+        .get("relay-disabled-models")
+        .and_then(|v| v.get(channel))
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+    {
+        return Err("Turn on switched-off models before editing aliases or exclusions".into());
+    }
     let list = models_list(
         oauth.get("model-alias").and_then(|m| m.get(channel)),
         aliases,
@@ -440,6 +561,110 @@ fn prune(doc: &mut Value) {
             }
         }
     }
+}
+
+fn toggle_model(
+    fields: &mut Map<String, Value>,
+    list_key: &str,
+    model: &str,
+    enabled: bool,
+    remove: bool,
+    inherited: Option<(&[Value], &[Value])>,
+) -> Result<(), String> {
+    let had_models = fields.contains_key(list_key);
+    let mut parked = fields
+        .get("relay-disabled-models")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let base = if parked.is_empty() {
+        json!({"present":fields.contains_key("excluded-models"),"values":fields.get("excluded-models").cloned().unwrap_or_else(||Value::Array(inherited.map_or_else(Vec::new,|(base,_)|base.to_vec())))})
+    } else {
+        fields
+            .get("relay-model-exclusion-base")
+            .cloned()
+            .ok_or(INVALID)?
+    };
+    let mut excluded = base["values"].as_array().cloned().ok_or(INVALID)?;
+    let mut models = fields
+        .get(list_key)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if enabled {
+        let record = parked
+            .remove(model)
+            .ok_or("Model is not disabled by this switch")?;
+        if excluded.iter().filter_map(Value::as_str).any(|p| {
+            p.strip_suffix('*')
+                .map_or(p == model, |prefix| model.starts_with(prefix))
+        }) {
+            return Err(
+                "An existing exclusion still hides this model. Remove that exclusion first.".into(),
+            );
+        }
+        let saved = record["models"].as_array().ok_or(INVALID)?;
+        for entry in saved {
+            let route = entry.get("alias").or_else(|| entry.get("name"));
+            if models
+                .iter()
+                .any(|m| m.get("alias").or_else(|| m.get("name")) == route)
+            {
+                return Err("An alias now uses this name. Resolve it before enabling.".into());
+            }
+        }
+        models.extend(saved.clone());
+    } else {
+        if parked.contains_key(model) {
+            return Err("Model already disabled".into());
+        }
+        let mut removed = Vec::new();
+        models.retain(|m| {
+            if m["name"].as_str() == Some(model) || m["alias"].as_str() == Some(model) {
+                removed.push(m.clone());
+                !remove
+            } else {
+                true
+            }
+        });
+        let mut names = vec![Value::String(model.into())];
+        if let Some((_, extra)) = inherited {
+            names.extend(extra.iter().cloned());
+        }
+        for m in &removed {
+            for key in ["name", "alias"] {
+                if let Some(s) = m[key].as_str().filter(|s| !s.is_empty()) {
+                    names.push(Value::String(s.into()));
+                }
+            }
+        }
+        let saved = if remove { removed } else { Vec::new() };
+        parked.insert(model.into(), json!({"models":saved,"excluded":names}));
+    }
+    if had_models || !models.is_empty() {
+        fields.insert(list_key.into(), Value::Array(models));
+    }
+    if parked.is_empty() {
+        if base["present"] == true {
+            fields.insert("excluded-models".into(), Value::Array(excluded));
+        } else {
+            fields.remove("excluded-models");
+        }
+        fields.remove("relay-disabled-models");
+        fields.remove("relay-model-exclusion-base");
+    } else {
+        for record in parked.values() {
+            for pattern in record["excluded"].as_array().ok_or(INVALID)? {
+                if !excluded.contains(pattern) {
+                    excluded.push(pattern.clone());
+                }
+            }
+        }
+        fields.insert("excluded-models".into(), Value::Array(excluded));
+        fields.insert("relay-disabled-models".into(), Value::Object(parked));
+        fields.insert("relay-model-exclusion-base".into(), base);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -506,6 +731,95 @@ mod tests {
 
     fn new(secret: &str) -> KeyDraft {
         KeyDraft::New(Secret::new(secret))
+    }
+
+    #[test]
+    fn oauth_default_switch_undo_removes_only_its_exclusion() {
+        let doc = fixture();
+        let change = |enabled| Edit::ToggleModel {
+            group: None,
+            provider: Provider::Codex,
+            model: "gpt-5".into(),
+            enabled,
+        };
+        let (off, _) = apply(&loaded(&doc), &doc, &change(false)).unwrap();
+        assert_eq!(
+            off["oauth"]["excluded-models"]["codex"],
+            json!(["gpt-5-mini", "gpt-5"])
+        );
+        let (on, _) = apply(&loaded(&off), &off, &change(true)).unwrap();
+        assert_eq!(
+            on["oauth"]["excluded-models"],
+            doc["oauth"]["excluded-models"]
+        );
+        let change = |enabled| Edit::ToggleModel {
+            group: None,
+            provider: Provider::Claude,
+            model: "claude-sonnet".into(),
+            enabled,
+        };
+        let (off, _) = apply(&loaded(&doc), &doc, &change(false)).unwrap();
+        let (on, _) = apply(&loaded(&off), &off, &change(true)).unwrap();
+        assert!(on["oauth"]["excluded-models"].get("claude").is_none());
+    }
+
+    #[test]
+    fn multiple_switches_restore_inherited_fields_in_any_order() {
+        let mut key = Map::new();
+        let inherited = vec![json!("old*")];
+        for name in ["first", "second"] {
+            toggle_model(
+                &mut key,
+                "models",
+                name,
+                false,
+                false,
+                Some((&inherited, &[])),
+            )
+            .unwrap();
+        }
+        assert!(!key.contains_key("models"));
+        toggle_model(&mut key, "models", "first", true, false, None).unwrap();
+        assert!(
+            key["excluded-models"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("old*"))
+        );
+        assert!(
+            key["excluded-models"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("second"))
+        );
+        toggle_model(&mut key, "models", "second", true, false, None).unwrap();
+        assert_eq!(key, Map::new());
+    }
+
+    #[test]
+    fn model_switches_restore_alias_metadata_and_key_overrides() {
+        let mut oauth=serde_json::from_value::<Map<String,Value>>(json!({"model-alias":[{"name":"source","alias":"visible","fork":false,"custom":12}],"excluded-models":["old*"]})).unwrap();
+        let original = oauth.clone();
+        toggle_model(&mut oauth, "model-alias", "source", false, true, None).unwrap();
+        assert_eq!(oauth["model-alias"], json!([]));
+        assert!(
+            oauth["excluded-models"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("visible"))
+        );
+        toggle_model(&mut oauth, "model-alias", "source", true, true, None).unwrap();
+        assert_eq!(oauth["model-alias"], original["model-alias"]);
+        assert_eq!(oauth["excluded-models"], original["excluded-models"]);
+        let mut group = serde_json::from_value::<Map<String, Value>>(
+            json!({"models":[{"name":"source","alias":"visible","context-length":123}]}),
+        )
+        .unwrap();
+        let models = group["models"].clone();
+        toggle_model(&mut group, "models", "source", false, false, None).unwrap();
+        assert_eq!(group["models"], models);
+        toggle_model(&mut group, "models", "source", true, false, None).unwrap();
+        assert_eq!(group["models"], models);
     }
 
     #[test]

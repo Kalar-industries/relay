@@ -166,6 +166,7 @@ impl Demo {
             },
             added: 0,
         };
+        demo.snapshot.sdk_version = "v8.1.23 (demo fixture)".into();
         demo.reload();
         let notes = demo.rebalance();
         demo.refresh(notes);
@@ -195,6 +196,7 @@ impl Demo {
                 .map(|f| Account::view(f, self.probes.get(&f.name), now))
                 .collect();
             self.snapshot.models = self.models();
+            self.sample_activity();
         } else {
             self.snapshot.accounts.clear();
             self.snapshot.models.clear();
@@ -205,6 +207,106 @@ impl Demo {
             (true, false) => "Stopped".into(),
         };
         self.report(message, false);
+    }
+
+    fn sample_activity(&mut self) {
+        use super::activity::{Activity, Identity, Sample};
+        self.snapshot.known_models.insert(
+            "claude".into(),
+            CLAUDE_MODELS.iter().map(|m| m.to_string()).collect(),
+        );
+        self.snapshot.known_models.insert(
+            "codex".into(),
+            CODEX_MODELS.iter().map(|m| m.to_string()).collect(),
+        );
+        let now = Utc::now();
+        let mut activity = Activity {
+            since: (now - Duration::minutes(45)).to_rfc3339(),
+            until: now.to_rfc3339(),
+            ..Activity::default()
+        };
+        for (i, a) in self.snapshot.accounts.iter_mut().enumerate() {
+            a.identity = format!("demo-{}", a.name);
+            a.five_hour = Some(Window {
+                used_percent: 23.,
+                resets_at: now + Duration::hours(3),
+                exhausted: false,
+            });
+            activity.accounts.push(Identity {
+                models: Vec::new(),
+                auth_index: a.index.clone(),
+                identity: a.identity.clone(),
+                name: a.name.clone(),
+                provider: a.provider.clone(),
+                disabled: a.availability == super::Availability::Disabled,
+                config_index: -1,
+                key_index: -1,
+            });
+            if i < 3 {
+                for n in 0..(8 + i) {
+                    activity.samples.push(Sample {
+                        auth_index: a.index.clone(),
+                        at: (now - Duration::minutes((n * 3 + i) as i64)).to_rfc3339(),
+                        failed: n == 3,
+                        tokens: 1200,
+                        model: if a.provider == "claude" {
+                            "claude-sonnet-4-5"
+                        } else {
+                            "gpt-5"
+                        }
+                        .into(),
+                    });
+                }
+            }
+            self.snapshot
+                .credits
+                .entry(a.index.clone())
+                .or_insert_with(|| super::Credits {
+                    known: true,
+                    identity: a.identity.clone(),
+                    redeemable: true,
+                    credits: vec![super::Credit {
+                        id: "demo-reset".into(),
+                        label: "Weekly reset (demo)".into(),
+                        count: 2,
+                        expires: (now + Duration::days(4)).to_rfc3339(),
+                        confirmation: "demo-confirmation".into(),
+                    }],
+                });
+        }
+        let mut claude = 0;
+        let mut compat = 0;
+        for g in &self.snapshot.providers {
+            if g.kind == super::Kind::Claude && !g.enabled {
+                continue;
+            }
+            for (j, k) in g.keys.iter().enumerate() {
+                let is_claude = g.kind == super::Kind::Claude;
+                activity.accounts.push(Identity {
+                    models: Vec::new(),
+                    auth_index: k.id.clone(),
+                    identity: format!("demo-{}", k.id),
+                    name: String::new(),
+                    provider: if is_claude {
+                        "claude"
+                    } else {
+                        "openai-compatibility"
+                    }
+                    .into(),
+                    disabled: !g.enabled,
+                    config_index: if is_claude { claude } else { compat },
+                    key_index: if is_claude { -1 } else { j as i64 },
+                });
+                if is_claude {
+                    claude += 1;
+                }
+            }
+            if g.kind == super::Kind::OpenAiCompatible {
+                compat += 1;
+            }
+        }
+        activity.samples.sort_by(|a, b| a.at.cmp(&b.at));
+        self.snapshot.activity = activity;
     }
 
     fn rebalance(&mut self) -> Vec<String> {
@@ -273,6 +375,85 @@ impl Demo {
 
     fn handle(&mut self, command: Command) {
         match command {
+            Command::OpenUsage { .. } => self.report(
+                "Demo: official Usage page confirmation accepted. No browser opened.",
+                false,
+            ),
+            Command::CheckVersion => self.report(
+                "Demo: linked SDK v8.1.23; stable v8.1.24 available. No network request sent.",
+                false,
+            ),
+            Command::CheckAccounts(only) => {
+                let mut checked = 0;
+                let mut skipped = 0;
+                for a in &self.snapshot.activity.accounts {
+                    if only.as_ref().is_some_and(|i| i != &a.auth_index) {
+                        continue;
+                    }
+                    if a.disabled {
+                        skipped += 1;
+                        continue;
+                    }
+                    self.snapshot.checks.insert(
+                        a.auth_index.clone(),
+                        "Demo · read-only health check passed".into(),
+                    );
+                    checked += 1;
+                }
+                self.report(
+                    format!("Demo checked {checked} accounts · {skipped} disabled skipped"),
+                    false,
+                );
+            }
+            Command::AccountAction {
+                index,
+                identity,
+                action,
+                value,
+            } => {
+                let Some(position) = self.files.iter().position(|a| {
+                    a.auth_index.as_ref() == Some(&index) && format!("demo-{}", a.name) == identity
+                }) else {
+                    return self.report("Account changed", true);
+                };
+                match action.as_str() {
+                    "label" => self.files[position].label = value,
+                    "enabled" => self.files[position].disabled = value == "true",
+                    "delete" if value == self.files[position].name => {
+                        self.files.remove(position);
+                    }
+                    _ => return self.report("Invalid account change", true),
+                }
+                self.refresh(vec!["Sample account saved".into()]);
+            }
+            Command::Redeem {
+                index,
+                identity,
+                credit,
+            } => {
+                let Some(account) = self
+                    .snapshot
+                    .accounts
+                    .iter()
+                    .find(|a| a.index == index && a.identity == identity)
+                else {
+                    return self.report("Account changed", true);
+                };
+                if account.availability == super::Availability::Disabled {
+                    return self.report("Account disabled", true);
+                }
+                if let Some(credits) = self.snapshot.credits.get_mut(&index)
+                    && let Some(c) = credits.credits.iter_mut().find(|c| {
+                        c.id == credit.id && c.confirmation == credit.confirmation && c.count > 0
+                    })
+                {
+                    c.count -= 1;
+                    c.confirmation = format!("demo-confirmation-{}", c.count);
+                    self.report("Demo reset redeemed. No provider request sent.", false);
+                    return;
+                }
+                self.report("Credit changed; check again", true);
+            }
             Command::Start if self.snapshot.running => self.report("Already running", false),
             Command::Start => {
                 self.snapshot.running = true;
@@ -372,6 +553,33 @@ mod tests {
 
     fn next(snapshots: &mpsc::Receiver<Snapshot>) -> Snapshot {
         snapshots.recv_timeout(Wait::from_secs(5)).unwrap()
+    }
+
+    #[test]
+    fn demo_checks_and_confirmed_resets_are_local_and_keep_priorities() {
+        let mut demo = Demo::new();
+        let priorities: Vec<_> = demo.files.iter().map(|a| a.priority).collect();
+        demo.handle(Command::CheckAccounts(None));
+        assert!(demo.snapshot.message.contains("disabled skipped"));
+        assert_eq!(
+            priorities,
+            demo.files.iter().map(|a| a.priority).collect::<Vec<_>>()
+        );
+        let a = demo.snapshot.accounts[0].clone();
+        let credit = demo.snapshot.credits[&a.index].credits[0].clone();
+        demo.handle(Command::Redeem {
+            index: a.index.clone(),
+            identity: a.identity.clone(),
+            credit: credit.clone(),
+        });
+        assert_eq!(demo.snapshot.credits[&a.index].credits[0].count, 1);
+        demo.handle(Command::Redeem {
+            index: a.index.clone(),
+            identity: a.identity,
+            credit,
+        });
+        assert!(demo.snapshot.error);
+        assert_eq!(demo.snapshot.credits[&a.index].credits[0].count, 1);
     }
 
     #[test]
