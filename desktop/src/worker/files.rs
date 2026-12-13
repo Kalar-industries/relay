@@ -222,6 +222,16 @@ pub fn prepare(paths: &Paths) -> Result<Secrets, String> {
     Ok(secrets)
 }
 
+pub fn validated_config(paths: &Paths) -> Result<Option<Value>, String> {
+    let Some(raw) = read_private(&paths.config())? else {
+        return Ok(None);
+    };
+    parse_config(paths, &raw)?;
+    serde_json::from_slice(&raw)
+        .map(Some)
+        .map_err(|_| "Invalid Relay configuration".into())
+}
+
 pub fn load_automatic(paths: &Paths) -> bool {
     read_private(&paths.settings())
         .ok()

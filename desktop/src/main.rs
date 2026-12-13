@@ -292,10 +292,10 @@ impl Relay {
                     ))
                     .child(button(
                         "key",
-                        "Copy API key",
+                        "Copy client key",
                         "copy",
                         on && !self.state.busy,
-                        |v, cx| v.send(Command::CopyKey, cx),
+                        |v, cx| v.send(Command::CopyClientKey, cx),
                         cx,
                     )),
             )
@@ -354,6 +354,68 @@ impl Relay {
                         )
                     }),
             )
+    }
+    fn api_keys(&self, cx: &Context<Self>) -> Div {
+        let keys = &self.state.api_keys;
+        let empty = self
+            .state
+            .api_keys_error
+            .clone()
+            .unwrap_or_else(|| "No provider API keys in the Relay configuration.".into());
+        panel()
+            .child(
+                row()
+                    .p(px(18.))
+                    .child(bold("API accounts", 16., INK))
+                    .child(label(keys.len().to_string(), 14., MUTED)),
+            )
+            .when(keys.is_empty(), |d| {
+                d.child(
+                    label(
+                        empty,
+                        14.,
+                        if self.state.api_keys_error.is_some() {
+                            0xb33340
+                        } else {
+                            MUTED
+                        },
+                    )
+                    .px(px(18.))
+                    .py(px(15.))
+                    .border_t_1()
+                    .border_color(rgb(LINE)),
+                )
+            })
+            .children(keys.iter().enumerate().map(|(i, key)| {
+                let id = key.id.clone();
+                let provider = if key.disabled {
+                    format!("{} · Disabled", key.provider)
+                } else {
+                    key.provider.to_string()
+                };
+                row()
+                    .px(px(18.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        stack()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(5.))
+                            .child(bold(key.name.clone(), 14., INK).truncate())
+                            .child(label(provider, 12., MUTED)),
+                    )
+                    .child(label(key.masked.clone(), 13., MUTED).font_family("Menlo"))
+                    .child(button(
+                        ("api-key", i),
+                        "Copy key",
+                        "copy",
+                        !self.state.busy,
+                        move |v, cx| v.send(Command::CopyApiKey(id.clone()), cx),
+                        cx,
+                    ))
+            }))
     }
     fn accounts(&self, cx: &Context<Self>) -> Div {
         let enabled = self.state.running && !self.state.busy;
@@ -654,6 +716,7 @@ impl Render for Relay {
                             .pb(px(32.))
                             .gap(px(19.))
                             .when(self.page == Page::Overview, |d| d.child(self.hero(cx)))
+                            .when(self.page == Page::Accounts, |d| d.child(self.api_keys(cx)))
                             .when(self.page != Page::Models, |d| {
                                 d.child(self.priority(cx)).child(self.accounts(cx))
                             })
