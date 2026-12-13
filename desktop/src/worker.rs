@@ -41,8 +41,8 @@ use providers::{Catalog, Rejected};
 pub use health::{Availability, Check, Health, short_time};
 pub use priority::Provider;
 pub use providers::{
-    Alias, DisabledReason, Edit, Endpoint, GroupDraft, KeyDraft, Kind, OAuthModels, ProviderGroup,
-    Secret,
+    Alias, DisabledReason, Edit, Endpoint, GroupDraft, KeyDraft, Kind, ModelAccess, OAuthModels,
+    ProviderGroup, Secret,
 };
 
 pub const PORT: u16 = 18327;
@@ -64,6 +64,12 @@ pub enum Command {
         identity: String,
     },
     CheckAccounts(Option<String>),
+    SetModel {
+        index: String,
+        identity: String,
+        model: String,
+        enabled: bool,
+    },
     AccountAction {
         index: String,
         identity: String,
@@ -428,12 +434,36 @@ impl Worker {
                 self.check_accounts(only).await;
                 self.check_pending.store(false, Ordering::SeqCst);
             }
+            Command::SetModel {
+                index,
+                identity,
+                model,
+                enabled,
+            } => {
+                let valid = self.snapshot.bound(&index).is_some_and(|a| {
+                    !a.disabled
+                        && a.identity == identity
+                        && a.model_access
+                            .iter()
+                            .any(|m| m.id == model && m.enabled != enabled)
+                });
+                if !valid {
+                    return self.report("Account changed. Refresh and try again.", true);
+                }
+                self.account_action(json!({"auth_index":index,"identity":identity,"action":"model","model":model,"enabled":enabled})).await
+            }
             Command::AccountAction {
                 index,
                 identity,
                 action,
                 value,
-            } => self.account_action(index, identity, action, value).await,
+            } => {
+                self.account_action(
+                    json!({"auth_index":index,"identity":identity,"action":action,
+                    "label":value,"confirm":value,"disabled":value=="true"}),
+                )
+                .await
+            }
             Command::Redeem {
                 index,
                 identity,
@@ -791,6 +821,7 @@ impl Worker {
             return Err(STALE.into());
         }
         if let Edit::ToggleModel {
+            key: None,
             group: None,
             provider,
             enabled: false,
@@ -1438,6 +1469,65 @@ mod tests {
 
     #[test]
     #[ignore = "needs RELAY_LAUNCHER pointing at a built cpa-launcher"]
+    fn real_launcher_switches_only_one_claude_key_and_preserves_aliases() {
+        let root = temp_root("key-models");
+        let paths = temp_paths(&root, real_launcher());
+        files::prepare(&paths).unwrap();
+        let mut doc = config(&paths);
+        doc["api-keys"] = json!({"claude":[{
+            "name":"same","base-url":"http://127.0.0.1:9","priority":12,
+            "models":[{"name":"target","alias":"a"},{"name":"target","alias":"b"},{"name":"other","alias":"keep"},{"name":"private","alias":"hide-it"}],
+            "excluded-models":["hide*"],"keys":[{"api-key":CLAUDE_A,"prefix":"one","excluded-models":null},{"api-key":CLAUDE_B,"prefix":"two"}]
+        },{"name":"same","base-url":"http://127.0.0.1:9","keys":[{"api-key":"example-key","prefix":"three"}]}]});
+        std::fs::write(paths.config(), doc.to_string()).unwrap();
+        let (commands, snapshots, handle) =
+            spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
+        let mut state = settled(&snapshots, "initial");
+        for enable in [false, true] {
+            let group = &state.providers[0];
+            let key = &group.keys[0];
+            assert!(key.access.choices(&[]).contains(&ModelAccess {
+                id: "target".into(),
+                enabled: !enable
+            }));
+            let switch = Edit::ToggleModel {
+                group: Some(group.id.clone()),
+                key: Some(key.id.clone()),
+                provider: Provider::Claude,
+                model: "target".into(),
+                enabled: enable,
+            };
+            commands.send(edit(&state, 1, switch)).unwrap();
+            let saved = settled(&snapshots, "save");
+            assert!(!saved.error, "{}", saved.message);
+            commands.send(Command::Start).unwrap();
+            let live = settled(&snapshots, "start");
+            assert!(live.running && !live.error, "{}", live.message);
+            for (i, prefix) in ["one", "two"].iter().enumerate() {
+                let index = live.key_index(&live.providers[0].keys[i].id).unwrap();
+                let ids = &live.activity.identity(&index).unwrap().models;
+                for alias in ["a", "b"] {
+                    assert_eq!(
+                        ids.contains(&format!("{prefix}/{alias}")),
+                        i == 1 || enable,
+                        "{ids:?}"
+                    );
+                }
+                assert!(ids.contains(&format!("{prefix}/keep")));
+                assert!(!ids.contains(&format!("{prefix}/hide-it")));
+            }
+            commands.send(Command::Stop).unwrap();
+            state = settled(&snapshots, "stop");
+            assert!(!state.known_models[&state.providers[1].keys[0].id].is_empty());
+        }
+        assert_eq!(config(&paths), doc);
+        drop(commands);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs RELAY_LAUNCHER pointing at a built cpa-launcher"]
     fn real_launcher_respects_a_legacy_claude_wildcard_until_explicit_enable() {
         let root = temp_root("legacy-launcher");
         let paths = temp_paths(&root, real_launcher());
@@ -1713,6 +1803,7 @@ mod tests {
         let off = apply(
             &stopped,
             Edit::ToggleModel {
+                key: None,
                 group: Some(
                     stopped
                         .providers
@@ -1738,6 +1829,7 @@ mod tests {
         apply(
             &stopped,
             Edit::ToggleModel {
+                key: None,
                 group: Some(
                     off.providers
                         .iter()

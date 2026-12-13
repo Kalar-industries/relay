@@ -8,7 +8,7 @@ use super::activity::{Activity, Client, Cooldown, Identity, Sample, Scope};
 use super::api::{AuthFile, AuthStatus};
 use super::health::ProbeError;
 use super::priority::{self, Plan, Provider, Window};
-use super::providers::Catalog;
+use super::providers::{Catalog, ModelAccess, excluded};
 use super::{Account, Channels, Command, Edit, Edited, PORT, STALE, STOP_TO_SAVE, Snapshot, edit};
 
 const CLAUDE_MODELS: [&str; 3] = ["claude-haiku-4-5", "claude-opus-4-5", "claude-sonnet-4-5"];
@@ -134,16 +134,6 @@ fn sample_accounts() -> (Vec<AuthFile>, HashMap<String, Result<Window, ProbeErro
     (files, probes)
 }
 
-fn excluded(patterns: &[String], model: &str) -> bool {
-    patterns.iter().any(|pattern| {
-        let pattern = pattern.to_lowercase();
-        match pattern.strip_suffix('*') {
-            Some(prefix) => model.starts_with(prefix),
-            None => model == pattern,
-        }
-    })
-}
-
 struct Demo {
     doc: Value,
     catalog: Catalog,
@@ -154,6 +144,7 @@ struct Demo {
     started: chrono::DateTime<Utc>,
     cleared: std::collections::HashSet<String>,
     sequence: usize,
+    disabled_models: std::collections::HashSet<(String, String)>,
 }
 
 impl Demo {
@@ -176,6 +167,7 @@ impl Demo {
             started: Utc::now(),
             cleared: Default::default(),
             sequence: 0,
+            disabled_models: Default::default(),
         };
         demo.snapshot.sdk_version = "v8.1.23 (demo fixture)".into();
         demo.reload();
@@ -256,6 +248,23 @@ impl Demo {
                         vec![]
                     },
                 ),
+                source_models: Vec::new(),
+                model_access: self.snapshot.known_models[&a.provider]
+                    .iter()
+                    .filter(|id| {
+                        !self
+                            .snapshot
+                            .oauth_models
+                            .iter()
+                            .any(|p| p.provider.name() == a.provider && excluded(&p.excluded, id))
+                    })
+                    .map(|id| ModelAccess {
+                        id: id.clone(),
+                        enabled: !self
+                            .disabled_models
+                            .contains(&(a.index.clone(), id.clone())),
+                    })
+                    .collect(),
                 models: Vec::new(),
                 auth_index: a.index.clone(),
                 identity: a.identity.clone(),
@@ -302,6 +311,8 @@ impl Demo {
                     } else {
                         vec![]
                     }),
+                    source_models: Vec::new(),
+                    model_access: Vec::new(),
                     models: g.models.iter().map(|m| m.name.clone()).collect(),
                     auth_index: k.id.clone(),
                     identity: format!("demo-{}", k.id),
@@ -471,6 +482,28 @@ impl Demo {
                     false,
                 );
             }
+            Command::SetModel {
+                index,
+                identity,
+                model,
+                enabled,
+            } => {
+                if !self.snapshot.bound(&index).is_some_and(|a| {
+                    a.identity == identity
+                        && !a.disabled
+                        && a.model_access
+                            .iter()
+                            .any(|m| m.id == model && m.enabled != enabled)
+                }) {
+                    return self.report("Account or model changed", true);
+                }
+                if enabled {
+                    self.disabled_models.remove(&(index, model));
+                } else {
+                    self.disabled_models.insert((index, model));
+                }
+                self.refresh(vec!["Sample model saved".into()]);
+            }
             Command::AccountAction {
                 index,
                 identity,
@@ -619,6 +652,37 @@ mod tests {
 
     fn next(snapshots: &mpsc::Receiver<Snapshot>) -> Snapshot {
         snapshots.recv_timeout(Wait::from_secs(5)).unwrap()
+    }
+
+    #[test]
+    fn sign_in_model_switch_is_local_and_survives_stop() {
+        let mut demo = Demo::new();
+        let index = "claude-work.json";
+        let model = CLAUDE_MODELS[0];
+        let change = |enabled| Command::SetModel {
+            index: index.into(),
+            identity: format!("demo-{index}"),
+            model: model.into(),
+            enabled,
+        };
+        let enabled = |demo: &Demo, name: &str| {
+            demo.snapshot
+                .activity
+                .identity(name)
+                .unwrap()
+                .model_access
+                .iter()
+                .find(|m| m.id == model)
+                .unwrap()
+                .enabled
+        };
+        demo.handle(change(false));
+        demo.handle(Command::Stop);
+        demo.handle(Command::Start);
+        assert!(!enabled(&demo, index));
+        assert!(enabled(&demo, "claude-lab.json"));
+        demo.handle(change(true));
+        assert!(enabled(&demo, index));
     }
 
     #[test]

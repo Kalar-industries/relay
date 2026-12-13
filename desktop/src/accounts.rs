@@ -3,7 +3,7 @@ use gpui::{prelude::*, *};
 use crate::ui::*;
 use crate::worker::{
     Account, Availability, Check, Command, Cooldown, DisabledReason, Edit, Endpoint, Kind,
-    Provider, ProviderGroup, short_time,
+    ModelAccess, Provider, ProviderGroup, short_time,
 };
 use crate::{Filter, Relay, Snapshot};
 use chrono::{DateTime, Utc};
@@ -36,6 +36,11 @@ impl Filter {
     }
 }
 
+enum ModelAction {
+    OAuth(Command),
+    Api(Edit),
+}
+
 pub enum Entry<'a> {
     OAuth(&'a Account),
     Api(&'a ProviderGroup),
@@ -45,7 +50,7 @@ impl Entry<'_> {
     fn key(&self) -> String {
         match self {
             Entry::OAuth(a) => format!("oauth:{}", a.name),
-            Entry::Api(g) => format!("api:{}", g.id),
+            Entry::Api(g) => format!("api:{}", g.keys.first().map_or(&g.id, |k| &k.id)),
         }
     }
 
@@ -462,6 +467,178 @@ impl Relay {
             })
     }
 
+    fn account_models(&self, entry: &Entry, cx: &Context<Self>) -> Div {
+        let key = format!("models:{}", entry.key());
+        let open = self.expanded.contains(&key);
+        let mut content = stack().gap(px(6.)).child(row().child(button(
+            "account-models",
+            "Models",
+            if open { "up" } else { "down" },
+            true,
+            move |v, _, cx| v.toggle(&key, cx),
+            cx,
+        )));
+        if !open {
+            return content;
+        }
+        if entry.disabled() {
+            return content.child(label("Enable this account to change models.", 12., MUTED));
+        }
+        match entry {
+            Entry::OAuth(a) => {
+                let Some(identity) = self
+                    .state
+                    .bound(&a.index)
+                    .filter(|i| i.identity == a.identity && !i.disabled)
+                else {
+                    return content.child(label(
+                        "Refresh to load current model access.",
+                        12.,
+                        MUTED,
+                    ));
+                };
+                if identity.model_access.is_empty() {
+                    return content.child(label(
+                        "No editable models. Check provider support and exclusion rules.",
+                        12.,
+                        MUTED,
+                    ));
+                }
+                content
+                    .child(label(
+                        "Only this sign-in. Each switch includes its aliases.",
+                        12.,
+                        MUTED,
+                    ))
+                    .child(self.model_rows(entry, None, &identity.model_access, cx))
+            }
+            Entry::Api(g) => {
+                if g.issue.is_some() {
+                    return content.child(label(
+                        "Fix this provider before changing models.",
+                        12.,
+                        MUTED,
+                    ));
+                }
+                if self.state.running {
+                    content = content.child(
+                        row()
+                            .child(label("Stop the proxy to change API models.", 12., MUTED))
+                            .child(settings_link("model-settings", cx)),
+                    );
+                }
+                if g.kind == Kind::OpenAiCompatible {
+                    let mut models: Vec<_> = g
+                        .models
+                        .iter()
+                        .map(|m| m.name.clone())
+                        .chain(g.disabled_models.iter().cloned())
+                        .collect();
+                    models.sort();
+                    models.dedup();
+                    let choices: Vec<_> = models
+                        .into_iter()
+                        .map(|id| ModelAccess {
+                            enabled: !g.disabled_models.contains(&id),
+                            id,
+                        })
+                        .collect();
+                    return content
+                        .child(label(
+                            "All keys in this group share these models and aliases.",
+                            12.,
+                            MUTED,
+                        ))
+                        .child(self.model_rows(entry, None, &choices, cx));
+                }
+                if !g.disabled_models.is_empty() {
+                    return content.child(label(
+                        "Provider switches control this group. Review the configuration.",
+                        12.,
+                        MUTED,
+                    ));
+                }
+                for (i, k) in g.keys.iter().enumerate() {
+                    if g.keys.len() > 1 {
+                        content =
+                            content.child(bold(format!("Key {} · {}", i + 1, k.masked), 12., INK));
+                    }
+                    if k.all_excluded {
+                        content =
+                            content.child(label("All models excluded for this key.", 12., MUTED));
+                        continue;
+                    }
+                    let known = self
+                        .state
+                        .known_models
+                        .get(&k.id)
+                        .map_or(&[][..], Vec::as_slice);
+                    content = content.child(
+                        self.model_rows(entry, Some(&k.id), &k.access.choices(known), cx)
+                            .id(("key-models", i)),
+                    );
+                }
+                content
+            }
+        }
+    }
+
+    fn model_rows(
+        &self,
+        entry: &Entry,
+        key: Option<&String>,
+        models: &[ModelAccess],
+        cx: &Context<Self>,
+    ) -> Div {
+        if models.is_empty() {
+            return label(
+                "No models available. Start the proxy to load the catalog or check the configuration.",
+                12.,
+                MUTED,
+            );
+        }
+        let revision = self.state.revision;
+        stack()
+            .gap(px(4.))
+            .children(models.iter().enumerate().map(|(i, m)| {
+                let model = m.id.clone();
+                let enabled = !m.enabled;
+                let ready = match entry {
+                    Entry::OAuth(_) => !self.state.busy,
+                    Entry::Api(_) => self.can_edit(),
+                };
+                let action = match entry {
+                    Entry::OAuth(a) => ModelAction::OAuth(Command::SetModel {
+                        index: a.index.clone(),
+                        identity: a.identity.clone(),
+                        model,
+                        enabled,
+                    }),
+                    Entry::Api(g) => ModelAction::Api(Edit::ToggleModel {
+                        group: Some(g.id.clone()),
+                        key: key.cloned(),
+                        provider: Provider::Claude,
+                        model,
+                        enabled,
+                    }),
+                };
+                row()
+                    .child(label(m.id.clone(), 13., INK).flex_1().min_w_0().truncate())
+                    .child(toggle_switch(
+                        ("model", i),
+                        m.enabled,
+                        ready,
+                        move |v, _, cx| match &action {
+                            ModelAction::OAuth(command) => v.send(command.clone(), cx),
+                            ModelAction::Api(edit) => {
+                                v.send_edit(edit.clone(), revision, cx);
+                            }
+                        },
+                        cx,
+                    ))
+            }))
+    }
+
     fn oauth_row(&self, entry: &Entry, a: &Account, cx: &Context<Self>) -> Div {
         let usage = a.health.usage.as_ref();
         let sub = match (entry.provider(), usage) {
@@ -498,6 +675,7 @@ impl Relay {
                                 INK,
                             ),
                         ))
+                        .child(self.account_models(entry,cx))
                         .child(fact("Sign-in", label(a.health.auth_text(), 13., INK)))
                         .child(fact(
                             "Weekly usage",
@@ -665,19 +843,11 @@ impl Relay {
                         ))
                         .child(fact(
                             "Keys",
-                            stack().gap(px(12.)).children((0..g.keys.len()).map(|k|self.key_detail(g,k,cx))),
+                            stack()
+                                .gap(px(12.))
+                                .children((0..g.keys.len()).map(|k| self.key_detail(g, k, cx))),
                         ))
-                        .child(fact(
-                            "Models",
-                            label(
-                                match g.models.len() {
-                                    0 => "Uses the provider's model names. Add aliases on the Models page.".to_string(),
-                                    n => format!("{n} model aliases. Edit them on the Models page."),
-                                },
-                                13.,
-                                INK,
-                            ),
-                        ))
+                        .child(self.account_models(entry, cx))
                         .when(g.headers > 0, |d| {
                             d.child(fact(
                                 "Headers",
@@ -951,7 +1121,7 @@ mod tests {
                 state
                     .providers
                     .iter()
-                    .map(|g| format!("api:{}", g.id))
+                    .map(|g| format!("api:{}", g.keys.first().map_or(&g.id, |k| &k.id)))
                     .collect::<Vec<_>>()
             );
         }

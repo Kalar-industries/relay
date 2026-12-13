@@ -372,6 +372,7 @@ impl Relay {
                                 Scope::Group(id) => (Some(id.clone()), Provider::Claude),
                             };
                             let edit = Edit::ToggleModel {
+                                key: None,
                                 group,
                                 provider,
                                 model: model.clone(),

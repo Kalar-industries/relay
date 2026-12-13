@@ -160,13 +160,13 @@ func TestModelSwitchesRejectConflictingOAuthOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := []byte(`{"oauth":{"relay-disabled-models":{"claude":{"model":{"excluded":["model"]}}}}}`)
-	if checkModelOverrides(raw, dir) == nil {
+	if checkModelOverrides(modelSwitchProviders(raw), dir, nil) == nil {
 		t.Fatal("account override bypassed provider switch")
 	}
 	if err := os.WriteFile(file, []byte(`{"type":"claude","disabled":true,"excluded_models":["old*"]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkModelOverrides(raw, dir); err != nil {
+	if err := checkModelOverrides(modelSwitchProviders(raw), dir, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -295,5 +295,32 @@ func TestClientFamilyDoesNotEchoRequestData(t *testing.T) {
 	}
 	if clientFamily(httptest.NewRequest("POST", "/other", nil)) != "Unknown" {
 		t.Fatal("unknown path")
+	}
+}
+
+func TestSwitchRulesRestoreCredentialOverridesAndRejectDrift(t *testing.T) {
+	metadata := map[string]any{
+		"excluded_models":      []string{"old-*", "private", "target"},
+		"relay_model_switches": accountSwitches{Base: []string{"old-*", "private"}, Off: []string{"target"}},
+	}
+	global := []string{"other-*"}
+	s, ok := switchesFor(metadata, global)
+	if !ok {
+		t.Fatal("valid credential rules rejected")
+	}
+	s.Off = nil
+	if got := strings.Join(s.rules(global), ","); got != "old-*,private" {
+		t.Fatal(got)
+	}
+	metadata["excluded_models"] = []string{"new-*", "target"}
+	if _, ok := switchesFor(metadata, global); ok {
+		t.Fatal("accepted changed exclusions")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.json"), []byte(`{"type":"claude","excluded_models":["target"],"relay_model_switches":{"off":["target"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if checkModelOverrides(nil, dir, map[string][]string{"claude": global}) == nil {
+		t.Fatal("silently bypassed changed inherited rules")
 	}
 }

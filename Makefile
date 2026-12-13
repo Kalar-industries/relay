@@ -15,6 +15,7 @@ check: build
 	go vet ./...
 	go test -race -count=1 ./...
 	python3 -I verify_routing.py ./cpa-launcher
+	python3 -I verify_account_models.py ./cpa-launcher
 	python3 -I verify_migration.py ./cpa-launcher
 	python3 -I verify.py
 

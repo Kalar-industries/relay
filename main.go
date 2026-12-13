@@ -86,6 +86,11 @@ func run(path string, local bool, lifetime io.Reader) error {
 		return err
 	}
 	defer auth.Close()
+	if len(snap.cfg.OAuthExcludedModels) > 0 {
+		if err = checkModelOverrides(nil, snap.cfg.AuthDir, snap.cfg.OAuthExcludedModels); err != nil {
+			return err
+		}
+	}
 	if err = os.Unsetenv("MANAGEMENT_PASSWORD"); err != nil {
 		return err
 	}
@@ -215,7 +220,7 @@ func load(path string) (*snapshot, error) {
 	if err = private(info, true); err != nil {
 		return nil, fmt.Errorf("auth directory: %w", err)
 	}
-	if err = checkModelOverrides(raw, cfg.AuthDir); err != nil {
+	if err = checkModelOverrides(snap.switched, cfg.AuthDir, nil); err != nil {
 		return nil, err
 	}
 	return snap, nil

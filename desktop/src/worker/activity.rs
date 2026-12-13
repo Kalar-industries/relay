@@ -131,6 +131,10 @@ pub struct Identity {
     pub cooldowns: Option<Vec<Cooldown>>,
     #[serde(default, deserialize_with = "model_list")]
     pub models: Vec<String>,
+    #[serde(default)]
+    pub source_models: Vec<String>,
+    #[serde(default)]
+    pub model_access: Vec<super::ModelAccess>,
     pub auth_index: String,
     pub identity: String,
     pub name: String,
@@ -424,6 +428,15 @@ impl Worker {
                         .iter()
                         .find(|a| a.auth_index == index)
                 {
+                    self.snapshot.known_models.insert(
+                        key.id.clone(),
+                        account
+                            .source_models
+                            .iter()
+                            .chain(&key.access.disabled)
+                            .cloned()
+                            .collect(),
+                    );
                     choices.extend(account.models.iter().cloned());
                 }
             }
@@ -539,21 +552,11 @@ impl Worker {
         }
     }
 
-    pub(super) async fn account_action(
-        &mut self,
-        index: String,
-        identity: String,
-        action: String,
-        value: String,
-    ) {
+    pub(super) async fn account_action(&mut self, body: serde_json::Value) {
         self.busy("Saving account");
         let result =
             async {
                 let api = self.api()?;
-                let body = json!({
-                    "auth_index":index,"identity":identity,"action":action,
-                    "label":value,"confirm":value,"disabled":value=="true"
-                });
                 api.relay_post("/relay/account", body)
                     .await
                     .map_err(|e| e.to_string())?;

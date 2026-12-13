@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -26,10 +27,11 @@ import (
 const responseLimit = 2 << 20
 
 type featureAPI struct {
-	engine   *gin.Engine
-	manager  *auth.Manager
-	http     *http.Client
-	switched map[string]bool
+	engine    *gin.Engine
+	manager   *auth.Manager
+	http      *http.Client
+	snap      *snapshot
+	accountMu sync.Mutex
 }
 
 type accountInput struct {
@@ -39,11 +41,13 @@ type accountInput struct {
 	Label    string `json:"label"`
 	Disabled bool   `json:"disabled"`
 	Confirm  string `json:"confirm"`
+	Model    string `json:"model"`
+	Enabled  *bool  `json:"enabled"`
 	Credit   string `json:"credit"`
 }
 
 func installFeatures(engine *gin.Engine, snap *snapshot, manager *auth.Manager, history *requestHistory) {
-	f := &featureAPI{engine: engine, manager: manager, http: safeClient(false), switched: snap.switched}
+	f := &featureAPI{engine: engine, manager: manager, http: safeClient(false), snap: snap}
 	snap.hub = f.hubLookup
 	history.resolve = func(index, id string) string {
 		for _, a := range manager.List() {
@@ -82,7 +86,14 @@ func installFeatures(engine *gin.Engine, snap *snapshot, manager *auth.Manager, 
 					}
 				}
 			}
-			for _, model := range cliproxy.GlobalModelRegistry().GetModelsForClient(a.ID) {
+			models := cliproxy.GlobalModelRegistry().GetModelsForClient(a.ID)
+			sources := sourceModels(a, models)
+			if a.FileName != "" {
+				item.ModelAccess, _ = f.modelAccess(a, sources)
+			} else if a.Provider == "claude" {
+				item.SourceModels = sources
+			}
+			for _, model := range models {
 				item.Models = append(item.Models, model.ID)
 			}
 			item.Cooldowns = auth.CooldownSnapshotForAuth(a, now)
@@ -287,6 +298,8 @@ func (f *featureAPI) probe(c *gin.Context) {
 }
 
 func (f *featureAPI) account(c *gin.Context) {
+	f.accountMu.Lock()
+	defer f.accountMu.Unlock()
 	a, in, ok := f.selected(c, true)
 	if !ok {
 		return
@@ -325,6 +338,17 @@ func (f *featureAPI) account(c *gin.Context) {
 	var method, path string
 	var body any
 	switch in.Action {
+	case "model":
+		if !exactModel(in.Model) || in.Enabled == nil || in.Label != "" || in.Confirm != "" || in.Disabled || in.Credit != "" {
+			c.AbortWithStatus(400)
+			return
+		}
+		method, path = "PATCH", "/v0/management/auth-files/fields"
+		body, ok = f.changeModel(a, in)
+		if !ok {
+			c.AbortWithStatus(409)
+			return
+		}
 	case "label":
 		if len(in.Label) > 128 || strings.ContainsFunc(in.Label, unicode.IsControl) {
 			c.AbortWithStatus(400)
@@ -332,7 +356,8 @@ func (f *featureAPI) account(c *gin.Context) {
 		}
 		method, path, body = "PATCH", "/v0/management/auth-files/fields", gin.H{"name": name, "auth_index": a.Index, "label": in.Label}
 	case "enabled":
-		if !in.Disabled && f.switched[a.Provider] && strings.TrimSpace(a.Attributes["excluded_models"]) != "" {
+		_, rulesValid := switchesFor(a.Metadata, f.snap.cfg.OAuthExcludedModels[a.Provider])
+		if !in.Disabled && (!rulesValid || f.snap.switched[a.Provider] && strings.TrimSpace(a.Attributes["excluded_models"]) != "") {
 			c.JSON(409, gin.H{"error": "Account model exclusions conflict with provider switches"})
 			return
 		}
@@ -386,15 +411,17 @@ func (f *featureAPI) latest(ctx context.Context) (releaseInfo, error) {
 }
 
 type safeAccount struct {
-	Cooldowns   []auth.CooldownView `json:"cooldowns"`
-	Models      []string            `json:"models"`
-	Index       string              `json:"auth_index"`
-	Identity    string              `json:"identity"`
-	Name        string              `json:"name"`
-	Provider    string              `json:"provider"`
-	Disabled    bool                `json:"disabled"`
-	ConfigIndex int                 `json:"config_index"`
-	KeyIndex    int                 `json:"key_index"`
+	ModelAccess  []modelAccess       `json:"model_access,omitempty"`
+	SourceModels []string            `json:"source_models,omitempty"`
+	Cooldowns    []auth.CooldownView `json:"cooldowns"`
+	Models       []string            `json:"models"`
+	Index        string              `json:"auth_index"`
+	Identity     string              `json:"identity"`
+	Name         string              `json:"name"`
+	Provider     string              `json:"provider"`
+	Disabled     bool                `json:"disabled"`
+	ConfigIndex  int                 `json:"config_index"`
+	KeyIndex     int                 `json:"key_index"`
 }
 
 var blockedNetworks = []netip.Prefix{

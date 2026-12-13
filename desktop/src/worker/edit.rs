@@ -22,6 +22,7 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
     }
     let summary = match edit {
         Edit::ToggleModel {
+            key,
             group,
             provider,
             model,
@@ -31,7 +32,62 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
             if model.is_empty() || model.contains(char::is_whitespace) || model.contains('*') {
                 return Err("Use one exact model name".into());
             }
-            if let Some(group) = group {
+            if let (Some(group), Some(key)) = (group, key) {
+                let slot = catalog.group(group)?;
+                let (selected, _) = catalog
+                    .key(key)
+                    .filter(|(k, _)| k.group == slot && slot.kind == Kind::Claude)
+                    .ok_or(INVALID)?;
+                let current = providers::group_at(doc, slot).ok_or(INVALID)?;
+                if providers::disabled_reason(slot, current).is_some()
+                    || current["relay-disabled-models"]
+                        .as_object()
+                        .is_some_and(|m| !m.is_empty())
+                {
+                    return Err("This group has a provider rule. Review the configuration.".into());
+                }
+                let key = &current["keys"][selected.index];
+                let access = providers::KeyModels::read(current, key);
+                if access.exclusions.iter().any(|p| p.trim() == "*")
+                    || (!access.configured.is_empty()
+                        && !access
+                            .choices(&[])
+                            .iter()
+                            .any(|m| m.id == model && m.enabled != *enabled))
+                {
+                    return Err("Model unavailable for this key".into());
+                }
+                let routes = access
+                    .configured
+                    .iter()
+                    .filter(|m| m.name == model)
+                    .map(|m| Value::String(m.route().to_owned()))
+                    .collect::<Vec<_>>();
+                if access.configured.iter().any(|m| {
+                    m.name != model
+                        && (m.route().eq_ignore_ascii_case(&model)
+                            || routes.iter().any(|id| {
+                                id.as_str()
+                                    .is_some_and(|id| id.eq_ignore_ascii_case(m.route()))
+                            }))
+                }) {
+                    return Err("Another model uses the same alias.".into());
+                }
+                let inherited = current["excluded-models"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice);
+                let fields = group_mut(&mut next, slot)?["keys"][selected.index]
+                    .as_object_mut()
+                    .ok_or(INVALID)?;
+                toggle_model(
+                    fields,
+                    "models",
+                    &model,
+                    *enabled,
+                    false,
+                    Some((inherited, &routes)),
+                )?;
+            } else if let Some(group) = group {
                 let slot = catalog.group(group)?;
                 let group = group_mut(&mut next, slot)?;
                 toggle_model(
@@ -146,7 +202,10 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
             excluded,
         } => oauth_models(&mut next, *provider, aliases, excluded)?,
     };
-    if !matches!(edit, Edit::EnableExcluded { .. }) {
+    if !matches!(
+        edit,
+        Edit::EnableExcluded { .. } | Edit::ToggleModel { group: Some(_), .. }
+    ) {
         prune(&mut next);
     }
     providers::check_sections(&next)?;
@@ -597,6 +656,18 @@ fn prune(doc: &mut Value) {
     }
 }
 
+fn merged_exclusions(base: &[Value], parked: &Map<String, Value>) -> Result<Vec<Value>, String> {
+    let mut result = base.to_vec();
+    for record in parked.values() {
+        for pattern in record["excluded"].as_array().ok_or(INVALID)? {
+            if !result.contains(pattern) {
+                result.push(pattern.clone());
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn toggle_model(
     fields: &mut Map<String, Value>,
     list_key: &str,
@@ -612,7 +683,18 @@ fn toggle_model(
         .cloned()
         .unwrap_or_default();
     let base = if parked.is_empty() {
-        json!({"present":fields.contains_key("excluded-models"),"values":fields.get("excluded-models").cloned().unwrap_or_else(||Value::Array(inherited.map_or_else(Vec::new,|(base,_)|base.to_vec())))})
+        let original = fields.get("excluded-models");
+        let values = original
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| {
+                Value::Array(inherited.map_or_else(Vec::new, |(base, _)| base.to_vec()))
+            });
+        let mut base = json!({"present":original.is_some(),"null":original==Some(&Value::Null),"values":values});
+        if remove && list_key == "models" {
+            base["models"] = fields.get(list_key).cloned().unwrap_or_default();
+        }
+        base
     } else {
         fields
             .get("relay-model-exclusion-base")
@@ -620,6 +702,12 @@ fn toggle_model(
             .ok_or(INVALID)?
     };
     let mut excluded = base["values"].as_array().cloned().ok_or(INVALID)?;
+    if !parked.is_empty()
+        && fields.get("excluded-models")
+            != Some(&Value::Array(merged_exclusions(&excluded, &parked)?))
+    {
+        return Err("Model exclusions changed. Review the configuration.".into());
+    }
     let mut models = fields
         .get(list_key)
         .and_then(Value::as_array)
@@ -629,10 +717,12 @@ fn toggle_model(
         let record = parked
             .remove(model)
             .ok_or("Model is not disabled by this switch")?;
-        if excluded.iter().filter_map(Value::as_str).any(|p| {
-            p.strip_suffix('*')
-                .map_or(p == model, |prefix| model.starts_with(prefix))
-        }) {
+        if list_key == "model-alias"
+            && excluded.iter().filter_map(Value::as_str).any(|p| {
+                p.strip_suffix('*')
+                    .map_or(p == model, |prefix| model.starts_with(prefix))
+            })
+        {
             return Err(
                 "An existing exclusion still hides this model. Remove that exclusion first.".into(),
             );
@@ -654,7 +744,7 @@ fn toggle_model(
         }
         let mut removed = Vec::new();
         models.retain(|m| {
-            if m["name"].as_str() == Some(model) || m["alias"].as_str() == Some(model) {
+            if m["name"].as_str().map(str::trim) == Some(model) {
                 removed.push(m.clone());
                 !remove
             } else {
@@ -675,11 +765,16 @@ fn toggle_model(
         let saved = if remove { removed } else { Vec::new() };
         parked.insert(model.into(), json!({"models":saved,"excluded":names}));
     }
-    if had_models || !models.is_empty() {
+    if let Some(original) = base["models"].as_array() {
+        models.sort_by_key(|m| original.iter().position(|entry| entry == m));
+    }
+    if remove && (had_models || !models.is_empty()) {
         fields.insert(list_key.into(), Value::Array(models));
     }
     if parked.is_empty() {
-        if base["present"] == true {
+        if base["null"] == true {
+            fields.insert("excluded-models".into(), Value::Null);
+        } else if base["present"] == true {
             fields.insert("excluded-models".into(), Value::Array(excluded));
         } else {
             fields.remove("excluded-models");
@@ -687,13 +782,7 @@ fn toggle_model(
         fields.remove("relay-disabled-models");
         fields.remove("relay-model-exclusion-base");
     } else {
-        for record in parked.values() {
-            for pattern in record["excluded"].as_array().ok_or(INVALID)? {
-                if !excluded.contains(pattern) {
-                    excluded.push(pattern.clone());
-                }
-            }
-        }
+        excluded = merged_exclusions(&excluded, &parked)?;
         fields.insert("excluded-models".into(), Value::Array(excluded));
         fields.insert("relay-disabled-models".into(), Value::Object(parked));
         fields.insert("relay-model-exclusion-base".into(), base);
@@ -768,9 +857,36 @@ mod tests {
     }
 
     #[test]
+    fn shared_switch_restores_all_aliases_in_order_and_rejects_a_foreign_key() {
+        let mut doc = fixture();
+        let group = &mut doc[API_KEYS]["openai-compatibility"][0];
+        group["disabled"] = json!(false);
+        group["models"] = json!([{"name":"one","alias":"a","extra":42},{"name":"two","alias":"b"},{"name":"one","alias":"c"}]);
+        let switch = |catalog: &Catalog, key: Option<String>, enabled| Edit::ToggleModel {
+            group: Some(catalog.providers()[1].id.clone()),
+            key,
+            provider: Provider::Claude,
+            model: "one".into(),
+            enabled,
+        };
+        let catalog = loaded(&doc);
+        let key = catalog.providers()[0].keys[0].id.clone();
+        assert!(apply(&catalog, &doc, &switch(&catalog, Some(key), false)).is_err());
+        let (off, _) = apply(&catalog, &doc, &switch(&catalog, None, false)).unwrap();
+        assert_eq!(
+            off[API_KEYS]["openai-compatibility"][0]["models"],
+            json!([{"name":"two","alias":"b"}])
+        );
+        let catalog = loaded(&off);
+        let (on, _) = apply(&catalog, &off, &switch(&catalog, None, true)).unwrap();
+        assert_eq!(on, doc);
+    }
+
+    #[test]
     fn oauth_default_switch_undo_removes_only_its_exclusion() {
         let doc = fixture();
         let change = |enabled| Edit::ToggleModel {
+            key: None,
             group: None,
             provider: Provider::Codex,
             model: "gpt-5".into(),
@@ -787,6 +903,7 @@ mod tests {
             doc["oauth"]["excluded-models"]
         );
         let change = |enabled| Edit::ToggleModel {
+            key: None,
             group: None,
             provider: Provider::Claude,
             model: "claude-sonnet".into(),

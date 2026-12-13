@@ -435,12 +435,109 @@ pub fn aliases_in(list: Option<&Value>) -> Vec<Alias> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct ModelAccess {
+    pub id: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyModels {
+    pub configured: Vec<Alias>,
+    pub disabled: Vec<String>,
+    pub exclusions: Vec<String>,
+}
+
+fn inherited<'a>(group: &'a Value, key: &'a Value, field: &str) -> &'a Value {
+    key.get(field)
+        .filter(|v| !v.is_null())
+        .unwrap_or(&group[field])
+}
+
+impl KeyModels {
+    pub fn read(group: &Value, key: &Value) -> Self {
+        Self {
+            configured: aliases_in(Some(inherited(group, key, "models"))),
+            disabled: disabled_names(key.get("relay-disabled-models")),
+            exclusions: inherited(group, key, "excluded-models")
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    pub fn choices(&self, discovered: &[String]) -> Vec<ModelAccess> {
+        let mut models = if self.configured.is_empty() {
+            discovered
+                .iter()
+                .filter(|m| !excluded(&self.exclusions, m))
+                .cloned()
+                .collect()
+        } else {
+            self.configured
+                .iter()
+                .filter(|m| !excluded(&self.exclusions, m.route()))
+                .map(|m| m.name.clone())
+                .collect::<Vec<_>>()
+        };
+        models.extend(self.disabled.iter().cloned());
+        models.sort();
+        models.dedup();
+        models
+            .into_iter()
+            .map(|id| ModelAccess {
+                enabled: !self.disabled.contains(&id),
+                id,
+            })
+            .collect()
+    }
+}
+
+impl Alias {
+    pub fn route(&self) -> &str {
+        if self.alias.is_empty() {
+            &self.name
+        } else {
+            &self.alias
+        }
+    }
+}
+
+pub fn excluded(patterns: &[String], model: &str) -> bool {
+    let id = model.to_lowercase();
+    patterns.iter().any(|pattern| {
+        let pattern = pattern.trim().to_lowercase();
+        let Some((head, tail)) = pattern.split_once('*') else {
+            return pattern == id;
+        };
+        let Some(mut rest) = id.strip_prefix(head) else {
+            return false;
+        };
+        let (middle, end) = tail.rsplit_once('*').unwrap_or(("", tail));
+        let Some(body) = rest.strip_suffix(end) else {
+            return false;
+        };
+        rest = body;
+        for part in middle.split('*').filter(|p| !p.is_empty()) {
+            let Some((_, next)) = rest.split_once(part) else {
+                return false;
+            };
+            rest = next;
+        }
+        true
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyView {
     pub id: String,
     pub masked: String,
     pub ignored_flag: bool,
     pub all_excluded: bool,
+    pub access: KeyModels,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -491,6 +588,7 @@ pub struct GroupDraft {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
     ToggleModel {
+        key: Option<String>,
         group: Option<String>,
         provider: Provider,
         model: String,
@@ -730,6 +828,7 @@ impl Catalog {
                     .map(|(key, secret, flagged)| KeyView {
                         id: self.keys.id_of(&(*key, secret.clone())).to_string(),
                         masked: secret.masked(),
+                        access: KeyModels::read(group, &group["keys"][key.index]),
                         ignored_flag: *flagged && slot.kind == Kind::Claude,
                         all_excluded: slot.kind == Kind::Claude
                             && all_excluded(group, &group["keys"][key.index]),
