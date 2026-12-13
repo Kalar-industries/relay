@@ -223,12 +223,12 @@ impl Snapshot {
 
     pub fn route_name(&self, index: &str) -> String {
         if let Some(a) = self.accounts.iter().find(|a| a.index == index) {
-            return format!("{} / {}", a.provider, a.label);
+            return format!("{} · {}", a.label, a.provider);
         }
         for group in &self.providers {
             for key in &group.keys {
                 if self.key_index(&key.id).as_deref() == Some(index) {
-                    return format!("{} / {}", group.name, key.masked);
+                    return format!("{} · {}", key.masked, group.name);
                 }
             }
         }
@@ -282,14 +282,11 @@ pub fn forecast(used: f64, reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
         return "Pace unknown · insufficient window data".into();
     }
     if used >= 100. {
-        return "0% remaining · exhausted before reset".into();
+        return "Weekly quota exhausted".into();
     }
     let elapsed = (604800. - left) / 86400.;
     if elapsed < 1. / 24. || used == 0. {
-        return format!(
-            "{:.1}% remaining · pace unknown · insufficient data",
-            100. - used
-        );
+        return "Pace unknown · insufficient data".into();
     }
     let pace = used / elapsed;
     let days = (100. - used) / pace;
@@ -301,10 +298,7 @@ pub fn forecast(used: f64, reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
     } else {
         "lasts through reset".into()
     };
-    format!(
-        "{:.1}% remaining · {pace:.1}% of quota/day · {outcome}",
-        100. - used
-    )
+    format!("{pace:.1}% of quota/day · {outcome}")
 }
 
 fn release_message(installed: &str, latest: &str) -> String {

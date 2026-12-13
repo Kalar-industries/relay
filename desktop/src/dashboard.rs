@@ -118,7 +118,7 @@ impl Relay {
             {
                 summary = summary.child(label(
                     format!(
-                        "{} · {}",
+                        "{} · {} · Resets {}",
                         if same {
                             "Weekly"
                         } else if next.is_some() {
@@ -126,7 +126,8 @@ impl Relay {
                         } else {
                             "Last used"
                         },
-                        forecast(u.used_percent, u.resets_at, at)
+                        forecast(u.used_percent, u.resets_at, at),
+                        short_time(u.resets_at)
                     ),
                     12.,
                     MUTED,
@@ -290,7 +291,11 @@ impl Relay {
             });
         row().child(bold(quota, 12., VIOLET)).child(
             label(
-                resets.map_or("Resets unknown".into(), |n| format!("{n} resets")),
+                match resets {
+                    None => "Resets unknown".into(),
+                    Some(1) => "1 reset".into(),
+                    Some(n) => format!("{n} resets"),
+                },
                 12.,
                 MUTED,
             )
@@ -377,7 +382,11 @@ impl Relay {
                     .when_some(a.health.usage.as_ref(), |d, u| {
                         d.child(label(
                             if u.resets_at > Utc::now() {
-                                forecast(u.used_percent, u.resets_at, at)
+                                format!(
+                                    "{:.1}% left · {}",
+                                    100. - u.used_percent,
+                                    forecast(u.used_percent, u.resets_at, at)
+                                )
                             } else {
                                 "Reset reached. Check quota again.".into()
                             },

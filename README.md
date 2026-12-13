@@ -20,7 +20,7 @@ The build signs the app locally. This preview has no notarized installer. The ap
 1. Open **Settings** with Command-comma. Select **Start proxy**.
 2. In **Accounts**, select **Add Claude** or **Add Codex**. Complete sign-in in your browser.
 3. In **Settings**, select **Copy URL** and set your client's base URL. The default is `http://127.0.0.1:18327/v1`. Select **Copy client key** and paste the key into your client's secret settings.
-4. In **Models**, select **Copy client IDs** to find and copy a model ID. Type to filter the list. Press Escape to clear the filter.
+4. In **Models**, select **Copy model IDs** to find and copy a model ID. Type to filter the list. Press Escape to clear the filter.
 
 Closing the window leaves the proxy running. Use the menu bar icon to reopen Relay. Press Command-Q to stop the proxy and quit.
 
@@ -33,8 +33,8 @@ Select **Review issues** on Overview to open the affected accounts. Use the swit
 To change an API provider or model, select **Stop proxy** in Settings. This disconnects clients. Relay never stops them for an edit.
 
 - In **Accounts**, select **Add API provider** for Claude or an OpenAI-compatible endpoint. Expand a provider to copy a key or change its settings.
-- In **Models**, select **Provider switches**. Choose a provider and turn a model on or off. Start the proxy once to load sign-in models.
-- In **Advanced**, enter a model name such as `claude-sonnet-4-5` and an alias such as `sonnet`. Select **Add**, then **Save models**. For OAuth providers, you can also hide a model or a prefix such as `gpt-5-*`.
+- In **Models**, select **Enable models**. Choose a provider and turn a model on or off. Start the proxy once to load sign-in models.
+- In **Aliases and exclusions**, enter a model name such as `claude-sonnet-4-5` and an alias such as `sonnet`. Select **Add**, then **Save models**. For OAuth providers, you can also hide a model or a prefix such as `gpt-5-*`.
 
 Start the proxy again to apply changes. Select **Open demo** to try the controls with simulated traffic and cooldowns. The demo keeps changes in memory, spends no credits, and opens no port. Closing the demo discards its changes. You can also run `open -n dist/Relay.app --args --demo`.
 

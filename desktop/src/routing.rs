@@ -36,7 +36,7 @@ impl Count {
             return "No attempts".into();
         }
         format!(
-            "{} · {:.0}% success",
+            "{} · {:.0}% OK",
             self.total,
             100. * (self.total - self.failures) as f64 / self.total as f64
         )
@@ -456,7 +456,7 @@ mod tests {
             );
         }
         let map = Topology::recent(&activity, now);
-        assert_eq!(map.count.summary(), "60 · 50% success");
+        assert_eq!(map.count.summary(), "60 · 50% OK");
         assert!(matches!(map.columns[0][0].target, Target::Client("Codex")));
         assert!(matches!(
             map.columns[0][1].target,

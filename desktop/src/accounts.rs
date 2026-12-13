@@ -689,7 +689,7 @@ impl Relay {
             "No attempts".into()
         } else {
             format!(
-                "{:.0}% · {}",
+                "{:.0}% · {} req",
                 requests.success as f64 * 100. / requests.total as f64,
                 requests.total
             )

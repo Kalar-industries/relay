@@ -339,7 +339,7 @@ impl Relay {
             ))
             .when(names.is_empty(), |d| {
                 d.child(label(
-                    "Start once to load models, or add a model in Advanced.",
+                    "Start once to load models, or add a model in Aliases and exclusions.",
                     12.,
                     MUTED,
                 ))
@@ -477,7 +477,12 @@ impl Relay {
             return controls
                 .when(draft.dirty, |d| {
                     d.child(
-                        label("Save or revert changes in Advanced first.", 13., RED).px(px(18.)),
+                        label(
+                            "Save or revert changes in Aliases and exclusions first.",
+                            13.,
+                            RED,
+                        )
+                        .px(px(18.)),
                     )
                 })
                 .when_some(draft.error.clone(), |d, e| {
@@ -639,9 +644,9 @@ impl Relay {
         let pane = self.models.pane;
         let tabs = row().flex_wrap().flex_shrink_0().children(
             [
-                (Pane::Clients, "Copy client IDs"),
-                (Pane::Switches, "Provider switches"),
-                (Pane::Advanced, "Advanced"),
+                (Pane::Clients, "Copy model IDs"),
+                (Pane::Switches, "Enable models"),
+                (Pane::Advanced, "Aliases and exclusions"),
             ]
             .map(|(p, title)| {
                 segment(

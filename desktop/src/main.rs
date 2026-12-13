@@ -59,6 +59,7 @@ struct Relay {
     state: Snapshot,
     send: Sender<Command>,
     page: Page,
+    feedback_page: Page,
     paused: Option<(Snapshot, chrono::DateTime<chrono::Utc>)>,
     pulse: Option<(chrono::DateTime<chrono::Utc>, std::time::Instant)>,
     focus: FocusHandle,
@@ -108,6 +109,7 @@ impl Relay {
 
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         self.notice = None;
+        self.feedback_page = self.page;
         if self.send.send(command).is_ok() {
             self.state.busy = true;
         } else {
@@ -424,11 +426,12 @@ impl Relay {
 impl Render for Relay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         apply_theme(self.state.theme, window.appearance());
-        let message = if self.page == Page::Overview {
-            self.state.update_result.as_deref().unwrap_or_default()
-        } else {
-            self.notice.as_deref().unwrap_or(&self.state.message)
-        };
+        let message = self.notice.as_deref().unwrap_or_else(|| match self.page {
+            Page::Overview => self.state.update_result.as_deref().unwrap_or_default(),
+            Page::Settings if self.state.error => &self.state.message,
+            page if page == self.feedback_page => &self.state.message,
+            _ => "",
+        });
         let show_message = !matches!(message, "" | "Stopped" | "Running");
         div()
             .size_full()
@@ -693,6 +696,7 @@ fn main() {
                         state: Snapshot::default(),
                         send,
                         page: Page::Overview,
+                        feedback_page: Page::Accounts,
                         paused: None,
                         pulse: None,
                         focus,
