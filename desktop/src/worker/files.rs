@@ -174,10 +174,7 @@ fn parse_config(paths: &Paths, raw: &[u8]) -> Result<Secrets, String> {
         section.remove("excluded-models");
     }
     if let Some(section) = doc.get("api-keys") {
-        if section
-            .as_object()
-            .is_none_or(|m| m.len() != 1 || !section["claude"].is_array())
-        {
+        if !importable_api_keys(section) {
             return Err(invalid());
         }
         doc.as_object_mut().ok_or_else(invalid)?.remove("api-keys");
@@ -190,6 +187,23 @@ fn parse_config(paths: &Paths, raw: &[u8]) -> Result<Secrets, String> {
         return Err(invalid());
     }
     Ok(secrets)
+}
+
+fn importable_api_keys(section: &Value) -> bool {
+    section.as_object().is_some_and(|providers| {
+        !providers.is_empty()
+            && providers
+                .iter()
+                .all(|(provider, groups)| match provider.as_str() {
+                    "claude" => groups.is_array(),
+                    "openai-compatibility" => groups.as_array().is_some_and(|groups| {
+                        groups
+                            .iter()
+                            .all(|group| group.get("disabled") == Some(&Value::Bool(true)))
+                    }),
+                    _ => false,
+                })
+    })
 }
 
 pub fn prepare(paths: &Paths) -> Result<Secrets, String> {
@@ -287,6 +301,43 @@ mod tests {
         doc["server"]["host"] = json!("0.0.0.0");
         assert!(parse_config(&paths, doc.to_string().as_bytes()).is_err());
         fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn api_keys_accept_only_claude_and_disabled_openai_compatibility() {
+        let paths = temp_paths("api-keys");
+        let keys = Secrets {
+            client_key: "client".into(),
+            management_key: "management".into(),
+        };
+        let parses = |section: Value| {
+            let mut doc = config_document(&paths, &keys);
+            doc["api-keys"] = section;
+            parse_config(&paths, doc.to_string().as_bytes()).is_ok()
+        };
+        let disabled = json!({"name":"local","disabled":true});
+        assert!(parses(json!({"claude":[]})));
+        assert!(parses(json!({"openai-compatibility":[disabled]})));
+        assert!(parses(
+            json!({"claude":[{}],"openai-compatibility":[disabled, disabled]})
+        ));
+        assert!(!parses(json!({})));
+        assert!(!parses(json!([])));
+        assert!(!parses(json!({"gemini":[]})));
+        assert!(!parses(json!({"claude":[],"codex":[]})));
+        assert!(!parses(json!({"claude":{}})));
+        assert!(!parses(json!({"openai-compatibility":{}})));
+        assert!(!parses(json!({"openai-compatibility":["local"]})));
+        assert!(!parses(json!({"openai-compatibility":[{"name":"local"}]})));
+        assert!(!parses(
+            json!({"openai-compatibility":[{"disabled":false}]})
+        ));
+        assert!(!parses(
+            json!({"openai-compatibility":[{"disabled":"true"}]})
+        ));
+        assert!(!parses(
+            json!({"openai-compatibility":[disabled, {"disabled":false}]})
+        ));
     }
 
     #[test]
