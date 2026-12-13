@@ -1,5 +1,5 @@
 use crate::{
-    Filter, Page, Relay,
+    Relay,
     ui::*,
     worker::{Account, Availability, Command, Credit, Provider, forecast, short_time},
 };
@@ -24,33 +24,9 @@ fn account_name(title: &'static str, name: String) -> Div {
 }
 
 impl Relay {
-    pub fn overview(&self, cx: &Context<Self>) -> Div {
+    pub fn overview(&self) -> Div {
         let now = Utc::now();
         let state = &self.state;
-        let entries = state.entries();
-        let issues = entries
-            .iter()
-            .filter(|e| e.matches(Filter::Issues, state, now))
-            .count();
-        let fresh = state.running && state.activity.fresh(now);
-        let timers = state
-            .activity
-            .accounts
-            .iter()
-            .flat_map(|a| a.active(now))
-            .count();
-        let known = fresh
-            && state
-                .activity
-                .accounts
-                .iter()
-                .all(|a| a.cooldowns.is_some());
-        let attempts = state
-            .activity
-            .samples
-            .iter()
-            .filter(|s| now - s.at < chrono::Duration::seconds(60))
-            .count();
         let summaries = Provider::ALL.into_iter().filter_map(|provider| {
             let accounts: Vec<_> = state
                 .accounts
@@ -138,37 +114,6 @@ impl Relay {
             })
             .child(
                 panel()
-                    .child(
-                        row()
-                            .p(px(16.))
-                            .flex_wrap()
-                            .child(bold(format!("{} accounts", entries.len()), 16., INK))
-                            .child(chip(
-                                format!("{issues} need attention"),
-                                if issues > 0 { Tone::Warn } else { Tone::Good },
-                            ))
-                            .child(div().flex_1())
-                            .child(button(
-                                "overview-accounts",
-                                if issues > 0 {
-                                    "Review issues"
-                                } else {
-                                    "Accounts"
-                                },
-                                "Accounts",
-                                true,
-                                move |v, w, cx| {
-                                    let filter = if issues > 0 {
-                                        Filter::Issues
-                                    } else {
-                                        Filter::All
-                                    };
-                                    v.select_filter(filter, cx);
-                                    v.navigate(Page::Accounts, w, cx)
-                                },
-                                cx,
-                            )),
-                    )
                     .children(summaries)
                     .when(!state.providers.is_empty(), |d| {
                         d.child(
@@ -186,58 +131,20 @@ impl Relay {
                                 }),
                         )
                     })
-                    .when(entries.is_empty(), |d| {
-                        d.child(section().child(label(
-                            if state.running {
-                                "Add a sign-in or API provider in Accounts."
-                            } else {
-                                "OAuth accounts load while the proxy runs."
-                            },
-                            13.,
-                            MUTED,
-                        )))
-                    }),
-            )
-            .child(
-                panel().child(
-                    row()
-                        .flex_wrap()
-                        .p(px(16.))
-                        .child(bold(
-                            if fresh {
-                                format!("{attempts} attempts · 60s")
-                            } else if state.running {
-                                "Activity unavailable".into()
-                            } else {
-                                "Activity paused".into()
-                            },
-                            14.,
-                            INK,
-                        ))
-                        .when(state.running, |d| {
-                            d.child(chip(
-                                if known {
-                                    format!("{timers} cooldowns")
+                    .when(
+                        state.accounts.is_empty() && state.providers.is_empty(),
+                        |d| {
+                            d.child(section().child(label(
+                                if state.running {
+                                    "Add a sign-in or API provider in Accounts."
                                 } else {
-                                    "Cooldowns unknown".into()
+                                    "OAuth accounts load while the proxy runs."
                                 },
-                                if known && timers > 0 {
-                                    Tone::Warn
-                                } else {
-                                    Tone::Quiet
-                                },
-                            ))
-                        })
-                        .child(div().flex_1())
-                        .child(button(
-                            "overview-routing",
-                            "Live routing",
-                            "Live routing",
-                            true,
-                            |v, w, cx| v.navigate(Page::Routing, w, cx),
-                            cx,
-                        )),
-                ),
+                                13.,
+                                MUTED,
+                            )))
+                        },
+                    ),
             )
     }
 

@@ -216,6 +216,12 @@ fn endpoint_text(endpoint: &Endpoint) -> String {
 }
 
 impl Snapshot {
+    pub fn needs_attention(&self, now: DateTime<Utc>) -> bool {
+        self.entries()
+            .iter()
+            .any(|entry| entry.matches(Filter::Issues, self, now))
+    }
+
     pub fn entries(&self) -> Vec<Entry<'_>> {
         let mut accounts: Vec<_> = self.accounts.iter().collect();
         accounts.sort_unstable_by_key(|a| {
@@ -301,11 +307,30 @@ impl Relay {
                 .filter(move |e| e.matches(filter, &self.state, now))
         };
         let shown: Vec<_> = matching(self.filter).collect();
+        let issues = matching(Filter::Issues).count();
         panel()
             .child(
                 row()
                     .flex_wrap()
                     .p(px(18.))
+                    .child(bold(
+                        if entries.len() == 1 {
+                            "1 account".into()
+                        } else {
+                            format!("{} accounts", entries.len())
+                        },
+                        16.,
+                        INK,
+                    ))
+                    .child(chip(
+                        if issues == 1 {
+                            "1 needs attention".into()
+                        } else {
+                            format!("{issues} need attention")
+                        },
+                        if issues > 0 { Tone::Warn } else { Tone::Good },
+                    ))
+                    .child(div().flex_1())
                     .children([Provider::Claude, Provider::Codex].map(|provider| {
                         let title = provider_title(provider.name());
                         button(
@@ -371,7 +396,14 @@ impl Relay {
                     Entry::OAuth(account) => self.oauth_row(entry, account, cx),
                     Entry::Api(group) => self.api_row(entry, group, cx),
                 };
-                card.id(entry.key())
+                let key = entry.key();
+                card.id(key.clone())
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .group("account-card")
+                    .hover(|s| s.bg(paint(CARD_HOVER)))
+                    .focus(|s| s.border_color(paint(VIOLET)))
+                    .on_click(cx.listener(move |v, _, _, cx| v.toggle(&key, cx)))
             }))
     }
 
@@ -451,16 +483,8 @@ impl Relay {
             Entry::Api(_) => chip("API key", Tone::Warn),
         };
         let details = row()
-            .id("entry")
             .flex_1()
             .min_w_0()
-            .tab_index(0)
-            .cursor_pointer()
-            .border_1()
-            .border_color(rgba(0))
-            .group("entry-details")
-            .rounded(px(7.))
-            .focus(|d| d.border_color(paint(VIOLET)))
             .child(badge.w(px(64.)).flex().justify_center())
             .when_some(entry.provider(), |d, provider| {
                 d.child(match provider {
@@ -481,9 +505,8 @@ impl Relay {
             .child(chip(status, tone))
             .child(
                 glyph(if open { "up" } else { "down" }, MUTED)
-                    .group_hover("entry-details", |s| s.text_color(paint(VIOLET))),
-            )
-            .on_click(cx.listener(move |v, _, _, cx| v.toggle(&key, cx)));
+                    .group_hover("account-card", |s| s.text_color(paint(VIOLET))),
+            );
         stack()
             .px(px(18.))
             .py(px(12.))
@@ -716,6 +739,7 @@ impl Relay {
                 d.child(
                     stack()
                         .bg(paint(SOFT))
+                        .group_hover("account-card",|s|s.bg(paint(CARD_HOVER)))
                         .px(px(18.))
                         .pl(px(92.))
                         .py(px(12.))
@@ -875,6 +899,7 @@ impl Relay {
                 d.child(
                     stack()
                         .bg(paint(SOFT))
+                        .group_hover("account-card", |s| s.bg(paint(CARD_HOVER)))
                         .px(px(18.))
                         .pl(px(92.))
                         .py(px(12.))
@@ -1139,6 +1164,19 @@ mod tests {
                 .filter(|e| e.matches(Filter::Codex, &state, now))
                 .all(|e| !e.matches(Filter::ApiKey, &state, now))
         );
+    }
+
+    #[test]
+    fn account_alert_tracks_cooldowns_and_issues_across_all_providers() {
+        let mut state = demo();
+        let now = Utc::now();
+        state.accounts.clear();
+        let issue = state.providers.iter().find_map(|g| g.issue).unwrap();
+        state.providers.retain(|g| g.enabled() && g.issue.is_none());
+        assert!(state.needs_attention(now));
+        assert!(!state.needs_attention(now + Duration::seconds(16)));
+        state.providers[0].issue = Some(issue);
+        assert!(state.needs_attention(now + Duration::seconds(16)));
     }
 
     #[test]

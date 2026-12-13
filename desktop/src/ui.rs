@@ -33,6 +33,7 @@ pub const VIOLET: Swatch = Swatch(0x6044d5, 0xb5a4ff);
 pub const SURFACE: Swatch = Swatch(0xffffff, 0x20212c);
 pub const RED: Swatch = Swatch(0xb33340, 0xff8c9b);
 pub const SOFT: Swatch = Swatch(0xf7f7fb, 0x181922);
+pub const CARD_HOVER: Swatch = Swatch(0xf1efff, 0x302e45);
 pub const ACCENT_BG: Swatch = Swatch(0xeeeaff, 0x373152);
 pub const GREEN: Swatch = Swatch(0x168057, 0x54d9a6);
 pub const AMBER: Swatch = Swatch(0x905100, 0xf5bb60);
@@ -197,8 +198,13 @@ pub fn button(
                 .cursor_pointer()
                 .hover(|d| d.bg(paint(ACCENT_BG)))
                 .focus(|d| d.border_color(paint(VIOLET)).bg(paint(ACCENT_BG)))
-                .on_click(cx.listener(move |v, _, window, cx| action(v, window, cx)))
         })
+        .on_click(cx.listener(move |v, _, window, cx| {
+            cx.stop_propagation();
+            if enabled {
+                action(v, window, cx);
+            }
+        }))
 }
 
 pub fn filled(
@@ -293,8 +299,13 @@ pub fn toggle_switch(
             d.tab_index(0)
                 .cursor_pointer()
                 .focus(|d| d.border_color(paint(INK)))
-                .on_click(cx.listener(move |v, _, w, cx| action(v, w, cx)))
         })
+        .on_click(cx.listener(move |v, _, window, cx| {
+            cx.stop_propagation();
+            if enabled {
+                action(v, window, cx);
+            }
+        }))
 }
 
 pub fn settings_link(id: impl Into<ElementId>, cx: &Context<Relay>) -> Stateful<Div> {

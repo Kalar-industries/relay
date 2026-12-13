@@ -28,7 +28,7 @@ Closing the window leaves the proxy running. Use the menu bar icon to reopen Rel
 
 Use Command-1 through Command-4 for **Overview**, **Accounts**, **Models**, and **Live routing**. The sidebar shows whether the proxy runs. In **Settings**, choose **System**, **Light**, or **Dark**. System follows macOS by default.
 
-In **Accounts**, select **All**, **Claude**, **Codex**, **API key**, **Disabled**, **Cooldown**, or **Issues**. Each count includes one card per sign-in or API group. **Claude** includes Claude API groups. **Codex** includes only Codex sign-ins. **Cooldown** includes active timers for a whole account, a key, or a single model. Select **Review issues** on Overview to open **Issues**.
+In **Accounts**, select **All**, **Claude**, **Codex**, **API key**, **Disabled**, **Cooldown**, or **Issues**. Each count includes one card per sign-in or API group. **Claude** includes Claude API groups. **Codex** includes only Codex sign-ins. **Cooldown** includes active timers for a whole account, a key, or a single model. An amber dot beside **Accounts** means an account needs attention or has an active cooldown. Select **Issues** to see these accounts. Click the card to expand or collapse it.
 
 Use the switch on a collapsed account to enable or disable it. OAuth changes apply immediately. An API provider switch affects every key in that group.
 
@@ -40,7 +40,7 @@ Relay skips health checks for Claude keys that exclude all models with `*`. If e
 - In **Models**, select **Enable models**. Choose a provider and turn a model on or off. Start the proxy once to load sign-in models.
 - In **Aliases and exclusions**, enter a model name such as `claude-sonnet-4-5` and an alias such as `sonnet`. Select **Add**, then **Save models**. For OAuth providers, you can also hide a model or a prefix such as `gpt-5-*`.
 
-Start the proxy again to apply changes. Select **Open demo** to try the controls with simulated traffic and cooldowns. The demo keeps changes in memory, spends no credits, and opens no port. Closing the demo discards its changes. You can also run `open -n dist/Relay.app --args --demo`.
+Start the proxy again to apply changes. In **Settings**, select **Open demo** to try the controls with simulated traffic and cooldowns. The demo keeps changes in memory, spends no credits, and opens no port. Closing the demo discards its changes. You can also run `open -n dist/Relay.app --args --demo`.
 
 ## Account priority
 

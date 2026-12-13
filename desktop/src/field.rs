@@ -184,7 +184,10 @@ impl TextField {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |v, _, window, cx| v.focus_field(id, window, cx)),
+                cx.listener(move |v, _, window, cx| {
+                    cx.stop_propagation();
+                    v.focus_field(id, window, cx)
+                }),
             )
     }
 }

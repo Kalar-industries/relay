@@ -150,6 +150,9 @@ impl Relay {
     }
 
     fn open_demo(&mut self, cx: &mut Context<Self>) {
+        if self.state.demo {
+            return;
+        }
         let launched = std::env::current_exe().and_then(|exe| {
             std::process::Command::new(exe)
                 .arg("--demo")
@@ -234,6 +237,7 @@ impl Relay {
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> Div {
+        let attention = self.state.needs_attention(chrono::Utc::now());
         stack()
             .w(px(205.))
             .h_full()
@@ -277,23 +281,14 @@ impl Relay {
                         .when(!active, |d| d.hover(|d| d.bg(paint(LINE))))
                         .child(glyph(p.title(), color))
                         .child(bold(p.title(), 14., color))
+                        .when(p == Page::Accounts && attention, |d| {
+                            d.child(div().flex_1())
+                                .child(div().size(px(8.)).rounded_full().bg(paint(AMBER)))
+                        })
                         .on_click(cx.listener(move |v, _, window, cx| v.navigate(p, window, cx)))
                 }),
             )
             .child(div().flex_1())
-            .when(!self.state.demo, |d| {
-                d.child(
-                    button(
-                        "open-demo",
-                        "Open demo",
-                        "open",
-                        true,
-                        |v, _, cx| v.open_demo(cx),
-                        cx,
-                    )
-                    .mb(px(10.)),
-                )
-            })
             .when(self.state.demo, |d| {
                 d.child(label("Demo · sample data only", 12., MUTED).px(px(10.)))
             })
@@ -430,6 +425,33 @@ impl Relay {
             .child(connection)
             .child(panel().child(appearance))
             .child(updates)
+            .when(!self.state.demo, |d| {
+                d.child(
+                    panel().child(
+                        row()
+                            .p(px(18.))
+                            .child(
+                                stack()
+                                    .flex_1()
+                                    .gap(px(4.))
+                                    .child(bold("Demo", 16., INK))
+                                    .child(label(
+                                        "Try Relay with sample accounts in a separate window.",
+                                        13.,
+                                        MUTED,
+                                    )),
+                            )
+                            .child(button(
+                                "open-demo",
+                                "Open demo",
+                                "open",
+                                true,
+                                |v, _, cx| v.open_demo(cx),
+                                cx,
+                            )),
+                    ),
+                )
+            })
             .when_some(self.state.config_error.clone(), |d, e| {
                 d.child(notice(e, Tone::Bad))
             })
@@ -443,7 +465,7 @@ impl Relay {
             return vec![self.confirm_view(window, cx).into_any_element()];
         }
         match self.page {
-            Page::Overview => vec![self.overview(cx).into_any_element()],
+            Page::Overview => vec![self.overview().into_any_element()],
             Page::Routing => vec![self.routing_view(cx).into_any_element()],
             Page::Settings => vec![self.settings_view(cx).into_any_element()],
             Page::Accounts => vec![
@@ -689,10 +711,7 @@ fn main() {
                             if this
                                 .update(cx, |v: &mut Relay, cx| {
                                     let second = chrono::Utc::now().timestamp();
-                                    if second != last_second
-                                        && v.state.running
-                                        && v.page != Page::Settings
-                                    {
+                                    if second != last_second && v.state.running {
                                         last_second = second;
                                         cx.notify();
                                     }
@@ -716,7 +735,10 @@ fn main() {
                     })
                     .detach();
                     Relay {
-                        state: Snapshot::default(),
+                        state: Snapshot {
+                            demo,
+                            ..Default::default()
+                        },
                         send,
                         page: Page::Overview,
                         feedback_page: Page::Accounts,
