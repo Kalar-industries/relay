@@ -72,6 +72,25 @@ func TestCreditsRequireVerifiableProviderGrant(t *testing.T) {
 	}
 }
 
+func TestClaudeResetAvailability(t *testing.T) {
+	for _, test := range []struct {
+		input string
+		known bool
+	}{
+		{`{"eligible":false,"grants":[]}`, true},
+		{`{"eligible":false,"grants":[{"id":"inactive","resets_left":2,"usable_now":true}]}`, true},
+		{`{"eligible":true,"grants":[]}`, true},
+		{`{"eligible":true}`, false},
+		{`{"eligible":null,"grants":[]}`, false},
+		{`{"grants":[]}`, false},
+	} {
+		list, known := decodeCredits("claude", []byte(`{"cedar_ember":`+test.input+`}`), time.Now())
+		if len(list) != 0 || known != test.known {
+			t.Errorf("%s: got %d usable grants, known=%v", test.input, len(list), known)
+		}
+	}
+}
+
 func TestSafeTransportRejectsPrivateAndRedirects(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("private endpoint reached") }))
 	defer target.Close()

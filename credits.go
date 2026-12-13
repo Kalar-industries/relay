@@ -49,7 +49,7 @@ func decodeCredits(provider string, raw []byte, now time.Time) ([]resetCredit, b
 	} else {
 		var data struct {
 			Block *struct {
-				Eligible bool `json:"eligible"`
+				Eligible *bool `json:"eligible"`
 				Grants   []struct {
 					ID     string   `json:"id"`
 					Count  *int     `json:"resets_left"`
@@ -62,7 +62,13 @@ func decodeCredits(provider string, raw []byte, now time.Time) ([]resetCredit, b
 				} `json:"grants"`
 			} `json:"cedar_ember"`
 		}
-		if json.Unmarshal(raw, &data) != nil || data.Block == nil || !data.Block.Eligible {
+		if json.Unmarshal(raw, &data) != nil || data.Block == nil || data.Block.Eligible == nil {
+			return nil, false
+		}
+		if !*data.Block.Eligible {
+			return result, true
+		}
+		if data.Block.Grants == nil {
 			return nil, false
 		}
 		for _, v := range data.Block.Grants {

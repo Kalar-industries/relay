@@ -75,6 +75,7 @@ impl Relay {
             .when(disabled, |d| d.child(chip("Disabled", Tone::Quiet)))
             .when(!disabled, |d| {
                 d.child(match available {
+                    Some(0) => chip("0 usable resets", Tone::Quiet),
                     Some(1) => chip("1 reset", Tone::Good),
                     Some(n) => chip(
                         format!("{n} resets"),
@@ -288,7 +289,7 @@ impl Relay {
         if let Some(credits) = self.state.credits.get(&a.index).filter(|c| c.known) {
             content = content.child(label(
                 format!(
-                    "Provider reset credits: {}",
+                    "Usable reset credits: {}",
                     credits
                         .credits
                         .iter()
