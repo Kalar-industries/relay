@@ -225,3 +225,38 @@ func TestResetRetryIdentitySurvivesRuntimeRegistration(t *testing.T) {
 		t.Fatal("different account shared retry id")
 	}
 }
+
+func TestHubOnlyAllowsProviderUsageReads(t *testing.T) {
+	m := auth.NewManager(nil, nil, nil)
+	a, err := m.Register(context.Background(), &auth.Auth{ID: "demo.json", FileName: "demo.json", Provider: "codex", Metadata: map[string]any{"access_token": "test-only", "account_id": "sample"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ = m.GetByID(a.ID)
+	calls := 0
+	f := featureAPI{manager: m, http: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Header.Get("Authorization") != "Bearer test-only" || r.Header.Get("Chatgpt-Account-Id") != "sample" || r.Header.Get("Cookie") != "" || r.Method != "GET" || r.URL.String() != usageURL(a) {
+			t.Fatal("unexpected hub request")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"rate_limit":{}}`))}, nil
+	})}}
+	for _, tc := range []struct {
+		method, target string
+		status         int
+	}{
+		{"GET", usageURL(a), 200}, {"POST", codexCreditsURL + "/consume", 404}, {"GET", "https://api.anthropic.com/api/oauth/usage", 404}, {"GET", usageURL(a) + "?q=1", 404}, {"GET", "http://127.0.0.1", 404},
+	} {
+		body, _ := json.Marshal(gin.H{"method": tc.method, "auth_index": a.Index, "url": tc.target, "header": gin.H{"Authorization": "Bearer $TOKEN$", "Cookie": "ignored"}})
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", hubCall, strings.NewReader(string(body)))
+		f.hubLookup(c)
+		if w.Code != tc.status || (tc.status == 200 && !strings.Contains(w.Body.String(), "rate_limit")) {
+			t.Fatal(tc, w.Code)
+		}
+	}
+	if calls != 1 {
+		t.Fatal(calls)
+	}
+}

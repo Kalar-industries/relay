@@ -44,6 +44,7 @@ type accountInput struct {
 
 func installFeatures(engine *gin.Engine, snap *snapshot, manager *auth.Manager, history *requestHistory) {
 	f := &featureAPI{engine: engine, manager: manager, http: safeClient(false), switched: snap.switched}
+	snap.hub = f.hubLookup
 	history.resolve = func(index, id string) string {
 		for _, a := range manager.List() {
 			if index != "" && a.Index == index || index == "" && id != "" && a.ID == id {
@@ -266,7 +267,18 @@ func (f *featureAPI) probe(c *gin.Context) {
 	if raw == nil {
 		raw = json.RawMessage(`{}`)
 	}
-	c.JSON(200, gin.H{"status_code": status, "body": raw, "identity": binding(a)})
+	result := gin.H{"status_code": status, "body": raw, "identity": binding(a)}
+	if apiKey == "" && status == http.StatusOK {
+		var credits []resetCredit
+		var known bool
+		if a.Provider == "claude" {
+			credits, known = accountCredits(a, raw)
+		} else if a.Provider == "codex" {
+			credits, known = f.readCredits(c, a)
+		}
+		result["resets"] = creditResponse(a, credits, known)
+	}
+	c.JSON(200, result)
 }
 
 func (f *featureAPI) account(c *gin.Context) {

@@ -24,7 +24,11 @@ const (
 	loginAccess
 )
 
+const hubCall = "/v0/management/api-call"
+
 var policy = map[route]access{
+	{http.MethodPost, hubCall}:                             managementAccess,
+	{http.MethodGet, "/v0/management/auth-files/models"}:   managementAccess,
 	{http.MethodPost, "/v8/management/models/refresh"}:     managementAccess,
 	{http.MethodGet, "/v0/management/config"}:              managementAccess,
 	{http.MethodGet, "/v0/management/auth-files"}:          managementAccess,
@@ -110,6 +114,13 @@ func (g *gate) handle(c *gin.Context) {
 		c.AbortWithStatus(http.StatusUnauthorized)
 	case c.Request.Method == http.MethodPatch && c.Request.URL.Path == "/v0/management/auth-files/fields" && !priorityFields(c.Request):
 		c.AbortWithStatus(http.StatusBadRequest)
+	case c.Request.URL.Path == hubCall:
+		c.Abort()
+		if g.snap.hub == nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		g.snap.hub(c)
 	case kind == loginAccess:
 		g.logins.start(c)
 	default:

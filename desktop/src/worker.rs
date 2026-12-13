@@ -547,12 +547,13 @@ impl Worker {
         let now = Utc::now();
         let mut usage: HashMap<String, Result<Window, ProbeError>> = HashMap::new();
         let mut short_windows = HashMap::new();
+        let mut credits = HashMap::new();
         for account in files.iter().filter(|f| !f.disabled) {
             let Some(provider) = Provider::parse(&account.provider) else {
                 continue;
             };
             let Some(status) = self
-                .wait_for_check(probe(api, provider, account, now))
+                .wait_for_check(probe(api, provider, account, now, &mut credits))
                 .await
             else {
                 return Ok(("Stopping".into(), false));
@@ -627,6 +628,7 @@ impl Worker {
         if unavailable > 0 && !rebalance {
             notes.push(format!("Usage unavailable for {unavailable} account(s)"));
         }
+        self.snapshot.credits = credits;
         self.snapshot.accounts = files
             .iter()
             .map(|f| {
@@ -880,6 +882,7 @@ async fn probe(
     provider: Provider,
     account: &AuthFile,
     now: DateTime<Utc>,
+    credits: &mut HashMap<String, Credits>,
 ) -> Result<(Result<Window, ProbeError>, Option<Window>), u16> {
     let Some(index) = account.auth_index.as_deref() else {
         return Ok((Err(ProbeError::NoAuthIndex), None));
@@ -899,6 +902,9 @@ async fn probe(
     let code = reply["status_code"].as_i64().unwrap_or(0);
     if code != 200 {
         return Ok((Err(ProbeError::Status(code)), None));
+    }
+    if let Ok(value) = serde_json::from_value(reply["resets"].clone()) {
+        credits.insert(index.to_owned(), value);
     }
     Ok((
         provider

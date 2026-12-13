@@ -385,7 +385,16 @@ impl Demo {
             ),
             Command::CheckAccounts(only) => {
                 let mut checked = 0;
-                let mut skipped = 0;
+                let mut skipped = if only.is_none() {
+                    self.snapshot
+                        .providers
+                        .iter()
+                        .filter(|g| !g.enabled && g.kind == super::Kind::Claude)
+                        .map(|g| g.keys.len())
+                        .sum::<usize>()
+                } else {
+                    0
+                };
                 for a in &self.snapshot.activity.accounts {
                     if only.as_ref().is_some_and(|i| i != &a.auth_index) {
                         continue;
@@ -560,7 +569,7 @@ mod tests {
         let mut demo = Demo::new();
         let priorities: Vec<_> = demo.files.iter().map(|a| a.priority).collect();
         demo.handle(Command::CheckAccounts(None));
-        assert!(demo.snapshot.message.contains("disabled skipped"));
+        assert!(demo.snapshot.message.contains("3 disabled skipped"));
         assert_eq!(
             priorities,
             demo.files.iter().map(|a| a.priority).collect::<Vec<_>>()

@@ -109,6 +109,10 @@ func (f *featureAPI) readCredits(c *gin.Context, a *auth.Auth) ([]resetCredit, b
 	if err != nil || status != 200 {
 		return nil, false
 	}
+	return accountCredits(a, raw)
+}
+
+func accountCredits(a *auth.Auth, raw []byte) ([]resetCredit, bool) {
 	list, known := decodeCredits(a.Provider, raw, time.Now())
 	for i := range list {
 		list[i].Confirmation = identity(binding(a), list[i].ID, strconv.Itoa(list[i].Count), list[i].Expires)
@@ -122,8 +126,12 @@ func (f *featureAPI) credits(c *gin.Context) {
 		return
 	}
 	list, known := f.readCredits(c, a)
+	c.JSON(200, creditResponse(a, list, known))
+}
+
+func creditResponse(a *auth.Auth, list []resetCredit, known bool) gin.H {
 	redeemable := a.Provider == "codex" && meta(a, "account_id") != "" || a.Provider == "claude" && meta(a, "organization_uuid") != ""
-	c.JSON(200, gin.H{"known": known, "credits": list, "identity": binding(a), "redeemable": redeemable})
+	return gin.H{"known": known, "credits": list, "identity": binding(a), "redeemable": redeemable}
 }
 
 func (f *featureAPI) redeem(c *gin.Context) {

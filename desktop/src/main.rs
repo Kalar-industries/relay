@@ -384,9 +384,9 @@ impl Relay {
         match self.page {
             Page::Overview => vec![
                 self.hero(cx).into_any_element(),
-                self.summary_view(cx).into_any_element(),
                 self.provider_summaries().into_any_element(),
-                self.activity_view(cx).into_any_element(),
+                self.activity_view().into_any_element(),
+                self.summary_view(cx).into_any_element(),
             ],
             Page::Accounts => vec![
                 self.priority_card(cx).into_any_element(),
@@ -458,6 +458,11 @@ impl Render for Relay {
                             .pb(px(17.))
                             .child(bold(self.page.title(), 27., INK))
                             .child(div().flex_1())
+                            .when(self.page == Page::Overview, |d| {
+                                d.child(label(format!("Core {}",self.state.sdk_version),12.,MUTED))
+                                .child(button("sdk-update","Check for updates","",!self.state.busy,|v,_,cx|v.send(Command::CheckVersion,cx),cx))
+                            })
+                            .when(self.page == Page::Accounts, |d| d.child(button("check-all","Check all accounts","",self.state.running && !self.state.busy,|v,_,cx|v.send(Command::CheckAccounts(None),cx),cx)))
                             .child(button(
                                 "refresh",
                                 if self.state.busy {

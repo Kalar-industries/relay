@@ -156,6 +156,7 @@ func lockAuthDir(path string) (*os.File, error) {
 }
 
 type snapshot struct {
+	hub        gin.HandlerFunc
 	switched   map[string]bool
 	path       string
 	digest     [sha256.Size]byte

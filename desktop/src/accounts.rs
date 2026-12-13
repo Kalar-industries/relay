@@ -56,7 +56,7 @@ impl Entry<'_> {
     }
 }
 
-fn provider_title(name: &str) -> String {
+pub fn provider_title(name: &str) -> String {
     match Provider::parse(name) {
         Some(Provider::Claude) => "Claude".into(),
         Some(Provider::Codex) => "Codex".into(),
@@ -233,7 +233,6 @@ impl Relay {
                     .flex_wrap()
                     .p(px(18.))
                     .child(bold("All accounts", 16., INK))
-                    .child(button("check-all","Check all accounts","",can_login,|v,_,cx|v.send(Command::CheckAccounts(None),cx),cx))
                     .child(label(entries.len().to_string(), 14., MUTED))
                     .child(div().flex_1())
                     .children([Provider::Claude, Provider::Codex].map(|provider| {

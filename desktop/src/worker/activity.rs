@@ -183,14 +183,37 @@ pub fn forecast(used: f64, reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let pace = used / elapsed;
     let days = (100. - used) / pace;
     let outcome = if days * 86400. < left {
-        format!("run-out in {days:.1} days, before reset")
+        format!(
+            "runs out {} before reset",
+            super::short_time(now + chrono::Duration::seconds((days * 86400.) as i64))
+        )
     } else {
         "lasts through reset".into()
     };
     format!(
-        "{:.1}% remaining · estimated {pace:.1} pp/day · {outcome}",
+        "{:.1}% remaining · {pace:.1}% of quota/day · {outcome}",
         100. - used
     )
+}
+
+fn release_message(installed: &str, latest: &str) -> String {
+    fn parts(v: &str) -> Option<[u64; 3]> {
+        let mut parts = v.strip_prefix('v')?.split('.');
+        let values = [
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ];
+        parts.next().is_none().then_some(values)
+    }
+    match (parts(installed), parts(latest)) {
+        (Some(a), Some(b)) if a < b => format!(
+            "Core {latest} available. Install a Relay build with this version to update from {installed}."
+        ),
+        (Some(a), Some(b)) if a == b => format!("Core {installed} is up to date."),
+        (Some(_), Some(_)) => format!("Core {installed} is newer than stable {latest}."),
+        _ => format!("Installed {installed} · stable {latest} · cannot compare versions"),
+    }
 }
 
 impl Worker {
@@ -236,6 +259,13 @@ impl Worker {
 
     fn bind_accounts(&mut self) {
         self.snapshot.activity_error = None;
+        self.snapshot.credits.retain(|index, credits| {
+            self.snapshot
+                .activity
+                .accounts
+                .iter()
+                .any(|a| !a.disabled && a.auth_index == *index && a.identity == credits.identity)
+        });
         for identity in &self.snapshot.activity.accounts {
             if !identity.name.is_empty() {
                 let models = self
@@ -318,10 +348,9 @@ impl Worker {
             }
             let v: serde_json::Value = serde_json::from_slice(&output.stdout)
                 .map_err(|_| "Invalid release response".to_string())?;
-            Ok::<_, String>(format!(
-                "Linked SDK {} · latest stable {}. Update requires a new Relay build.",
+            Ok::<_, String>(release_message(
                 v["installed"].as_str().unwrap_or("unknown"),
-                v["latest"].as_str().unwrap_or("unknown")
+                v["latest"].as_str().unwrap_or("unknown"),
             ))
         }
         .await;
@@ -425,8 +454,16 @@ impl Worker {
             else {
                 return self.report("Checks stopped", false);
             };
+            self.snapshot.credits.remove(&account.auth_index);
             let note = match result {
                 Ok(v) => {
+                    if let Ok(value) = serde_json::from_value::<Credits>(v["resets"].clone())
+                        && value.identity == account.identity
+                    {
+                        self.snapshot
+                            .credits
+                            .insert(account.auth_index.clone(), value);
+                    }
                     let code = v["status_code"].as_i64().unwrap_or(0);
                     if code == 200 {
                         if let Some(a) = self
@@ -483,25 +520,6 @@ impl Worker {
             self.snapshot
                 .checks
                 .insert(account.auth_index.clone(), note);
-            self.snapshot.credits.remove(&account.auth_index);
-            if !account.name.is_empty() {
-                let Some(result) = self
-                    .wait_for_check(api.relay_post(
-                        "/relay/credits",
-                        json!({"auth_index":account.auth_index,"identity":account.identity}),
-                    ))
-                    .await
-                else {
-                    return self.report("Checks stopped", false);
-                };
-                if let Ok(v) = result
-                    && let Ok(credits) = serde_json::from_value(v)
-                {
-                    self.snapshot
-                        .credits
-                        .insert(account.auth_index.clone(), credits);
-                }
-            }
             done += 1;
             self.snapshot.message = format!("Checking {done}/{total} · {skipped} disabled skipped");
             self.emit();
@@ -519,6 +537,12 @@ impl Worker {
 mod tests {
     use super::*;
     use chrono::Duration;
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(release_message("v8.1.9", "v8.1.10").contains("available"));
+        assert!(release_message("v8.1.23", "v8.1.23").contains("up to date"));
+        assert!(release_message("unknown", "v8.1.23").contains("cannot compare"));
+    }
     #[test]
     fn forecasts_handle_boundaries_and_exhaustion() {
         let now = Utc::now();

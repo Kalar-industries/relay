@@ -42,9 +42,11 @@ Turn off **Automatic priority** to edit values with **+** and **−**. Higher va
 
 ## Usage, request health, and resets
 
-Overview shows the linked CLIProxyAPI version from the launcher's Go build information. **Check stable release** contacts the official GitHub release API only when selected. It reports the installed and latest stable versions or an error. It never installs an update.
+Overview shows the linked CLIProxyAPI version from the launcher's Go build information. **Check for updates** contacts the official GitHub release API only when selected. It reports the installed and latest stable versions or an error. It never installs an update.
 
 Provider summaries separate the last completed request from the predicted next account. The prediction uses current priority; model support, cooldown, and session affinity can change the route. Weekly remaining quota, reset time, and estimated percentage points per day use the reported current window. Estimates assume the current window's average rate continues. Missing reset clocks, elapsed resets, and insufficient data stay unknown. The app also shows the five-hour window when reported.
+
+The local T3 hub can read Claude and Codex quota and Codex reset availability. Relay limits the compatibility route to those three provider lookups. Redeem a credit from Relay.
 
 The request strip shows the latest 24 completed upstream attempts for each OAuth account or API key. Green means success, red means failure, and gray means no sample. Requests, reported total tokens, and success rate cover a labeled process window, up to the last hour and 4096 attempts across the launcher. Retries count as separate attempts. The local history refreshes every five seconds without quota calls. It resets when the launcher stops. Relay does not retain prompts, headers, client keys, response bodies, or error bodies in this history. In-flight requests are not shown.
 
