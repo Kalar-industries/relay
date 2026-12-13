@@ -38,14 +38,31 @@ pub struct Secrets {
     pub management_key: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Serialize, Deserialize)]
-struct Settings {
-    automatic: bool,
+#[serde(default)]
+pub struct Settings {
+    pub automatic: bool,
+    pub theme: Theme,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { automatic: true }
+        Settings {
+            automatic: true,
+            theme: Theme::System,
+            extra: Default::default(),
+        }
     }
 }
 
@@ -247,18 +264,18 @@ pub fn replace_config(_lock: &WriteLock, paths: &Paths, raw: &[u8]) -> Result<()
         .map_err(|e| format!("{}: {e}", paths.data.display()))
 }
 
-pub fn load_automatic(paths: &Paths) -> bool {
-    read_private(&paths.settings())
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_slice::<Settings>(&raw).ok())
-        .unwrap_or_default()
-        .automatic
+pub fn settings(paths: &Paths) -> Result<Settings, String> {
+    match read_private(&paths.settings())? {
+        Some(raw) => serde_json::from_slice(&raw).map_err(|_| "Invalid Relay preferences".into()),
+        None => Ok(Settings::default()),
+    }
 }
 
-pub fn save_automatic(paths: &Paths, automatic: bool) -> Result<(), String> {
+pub fn update_settings(paths: &Paths, update: impl FnOnce(&mut Settings)) -> Result<(), String> {
     private_dir(&paths.data)?;
-    let raw = serde_json::to_vec(&Settings { automatic }).map_err(|e| e.to_string())?;
+    let mut prefs = settings(paths)?;
+    update(&mut prefs);
+    let raw = serde_json::to_vec(&prefs).map_err(|e| e.to_string())?;
     write_private(&paths.settings(), &raw, true)
 }
 
@@ -446,15 +463,38 @@ mod tests {
     }
 
     #[test]
+    fn old_preferences_default_to_system_and_keep_unrelated_keys() {
+        let paths = temp_paths("theme");
+        fs::create_dir_all(&paths.data).unwrap();
+        write_private(
+            &paths.settings(),
+            br#"{"automatic":false,"other":1}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(settings(&paths).unwrap().theme, Theme::System);
+        update_settings(&paths, |s| s.theme = Theme::Light).unwrap();
+        let prefs = settings(&paths).unwrap();
+        assert!(!prefs.automatic);
+        assert_eq!(prefs.theme, Theme::Light);
+        assert_eq!(prefs.extra["other"], 1);
+        fs::set_permissions(paths.settings(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(update_settings(&paths, |s| s.theme = Theme::Dark).is_err());
+        fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn automatic_setting_round_trips_privately() {
         let paths = temp_paths("settings");
         fs::create_dir_all(paths.data.parent().unwrap()).unwrap();
-        assert!(load_automatic(&paths));
-        save_automatic(&paths, false).unwrap();
-        assert!(!load_automatic(&paths));
+        assert!(settings(&paths).unwrap().automatic);
+        update_settings(&paths, |s| s.automatic = false).unwrap();
+        update_settings(&paths, |s| s.theme = Theme::Dark).unwrap();
+        assert!(!settings(&paths).unwrap().automatic);
+        assert_eq!(settings(&paths).unwrap().theme, Theme::Dark);
         assert_eq!(mode(&paths.settings()), 0o600);
-        save_automatic(&paths, true).unwrap();
-        assert!(load_automatic(&paths));
+        update_settings(&paths, |s| s.automatic = true).unwrap();
+        assert!(settings(&paths).unwrap().automatic);
         fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
     }
 }

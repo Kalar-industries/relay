@@ -1,10 +1,11 @@
 mod activity;
 mod api;
-pub use activity::{Activity, Credit, Credits, forecast};
+pub use activity::{Activity, Credit, Credits, Identity, Sample, forecast};
 mod child;
 mod demo;
 mod edit;
 mod files;
+pub use files::Theme;
 mod health;
 mod login;
 mod priority;
@@ -44,7 +45,7 @@ pub use providers::{
 };
 
 pub const PORT: u16 = 18327;
-pub const STOP_TO_SAVE: &str = "Stop the proxy to save changes. Relay never stops it for you.";
+pub const STOP_TO_SAVE: &str = "Stop the proxy in Settings to save changes.";
 const STALE: &str = "Settings changed on disk. The list is updated; review and save again.";
 const PBCOPY: &str = "/usr/bin/pbcopy";
 const CYCLE: Duration = Duration::from_secs(15 * 60);
@@ -56,6 +57,11 @@ pub enum Command {
         identity: String,
     },
     CheckVersion,
+    Theme(Theme),
+    ClearLocal {
+        index: String,
+        identity: String,
+    },
     CheckAccounts(Option<String>),
     AccountAction {
         index: String,
@@ -88,6 +94,7 @@ pub enum Command {
 pub struct Snapshot {
     pub known_models: HashMap<String, Vec<String>>,
     pub sdk_version: String,
+    pub update_result: Option<String>,
     pub activity: Activity,
     pub activity_error: Option<String>,
     pub checks: HashMap<String, String>,
@@ -97,6 +104,7 @@ pub struct Snapshot {
     pub running: bool,
     pub busy: bool,
     pub automatic: bool,
+    pub theme: Theme,
     pub accounts: Vec<Account>,
     pub providers: Vec<ProviderGroup>,
     pub oauth_models: Vec<OAuthModels>,
@@ -134,7 +142,7 @@ impl Account {
         probe: Option<&Result<Window, ProbeError>>,
         now: DateTime<Utc>,
     ) -> Account {
-        let (availability, health) = health::assess(file, probe, now);
+        let (availability, health) = health::assess(file, probe);
         Account {
             index: file.auth_index.clone().unwrap_or_default(),
             identity: String::new(),
@@ -300,10 +308,15 @@ impl Worker {
         interrupted: tokio::sync::watch::Receiver<()>,
         check_pending: Arc<AtomicBool>,
     ) -> Worker {
-        let automatic = paths.as_ref().map(files::load_automatic).unwrap_or(true);
+        let prefs = paths
+            .as_ref()
+            .ok()
+            .and_then(|p| files::settings(p).ok())
+            .unwrap_or_default();
         let snapshot = Snapshot {
             port: paths.as_ref().map_or(PORT, |p| p.port),
-            automatic,
+            automatic: prefs.automatic,
+            theme: prefs.theme,
             message: "Stopped".into(),
             ..Snapshot::default()
         };
@@ -399,6 +412,17 @@ impl Worker {
         match command {
             Command::OpenUsage { index, identity } => self.open_usage(index, identity).await,
             Command::CheckVersion => self.check_version().await,
+            Command::ClearLocal { index, identity } => self.clear_local(index, identity).await,
+            Command::Theme(theme) => match self
+                .paths()
+                .and_then(|p| files::update_settings(&p, |s| s.theme = theme))
+            {
+                Ok(()) => {
+                    self.snapshot.theme = theme;
+                    self.report("Appearance saved", false)
+                }
+                Err(e) => self.report(format!("Cannot save appearance. {e}"), true),
+            },
             Command::CheckAccounts(only) => {
                 self.check_accounts(only).await;
                 self.check_pending.store(false, Ordering::SeqCst);
@@ -480,6 +504,8 @@ impl Worker {
         self.snapshot.accounts.clear();
         self.snapshot.models.clear();
         self.snapshot.activity = Activity::default();
+        self.snapshot.activity_error = None;
+        self.snapshot.checks.clear();
         self.snapshot.credits.clear();
     }
 
@@ -497,6 +523,8 @@ impl Worker {
         self.snapshot.accounts.clear();
         self.snapshot.models.clear();
         self.snapshot.activity = Activity::default();
+        self.snapshot.activity_error = None;
+        self.snapshot.checks.clear();
         self.snapshot.credits.clear();
         let status = status
             .map(|s| s.to_string())
@@ -639,10 +667,7 @@ impl Worker {
             .collect();
         self.poll_activity().await;
         if notes.is_empty() {
-            notes.push(format!(
-                "Running on 127.0.0.1:{}",
-                self.paths.as_ref().map(|p| p.port).unwrap_or(PORT)
-            ));
+            notes.push("Running".into());
         }
         Ok((notes.join(". "), error))
     }
@@ -684,7 +709,7 @@ impl Worker {
     async fn set_automatic(&mut self, on: bool) {
         let saved = self
             .paths()
-            .and_then(|paths| files::save_automatic(&paths, on));
+            .and_then(|paths| files::update_settings(&paths, |s| s.automatic = on));
         if let Err(reason) = saved {
             return self.report(format!("Cannot save setting: {reason}"), true);
         }
@@ -1447,6 +1472,24 @@ mod tests {
         let refreshed = settled(&snapshots, "refresh");
         assert!(refreshed.running && !refreshed.error, "{refreshed:?}");
 
+        let mut sign_in = refreshed.accounts[0].clone();
+        for disabled in [true, false] {
+            assert!(!sign_in.identity.is_empty());
+            commands
+                .send(Command::AccountAction {
+                    index: sign_in.index.clone(),
+                    identity: sign_in.identity.clone(),
+                    action: "enabled".into(),
+                    value: disabled.to_string(),
+                })
+                .unwrap();
+            let switched = settled(&snapshots, "account switch");
+            assert!(switched.running && !switched.error, "{switched:?}");
+            sign_in = switched.accounts[0].clone();
+            assert_eq!(sign_in.availability == Availability::Disabled, disabled);
+            assert_eq!(std::fs::read(paths.config()).unwrap(), before);
+        }
+
         commands
             .send(Command::SetPriority("nobody.json".into(), 3))
             .unwrap();
@@ -1461,7 +1504,7 @@ mod tests {
         commands.send(Command::Automatic(false)).unwrap();
         let manual = settled(&snapshots, "automatic");
         assert!(!manual.automatic && !manual.error);
-        assert!(!files::load_automatic(&paths));
+        assert!(!files::settings(&paths).unwrap().automatic);
 
         commands.send(Command::Start).unwrap();
         assert_eq!(

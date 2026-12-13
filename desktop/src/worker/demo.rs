@@ -4,6 +4,7 @@ use std::sync::mpsc;
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 
+use super::activity::{Activity, Client, Cooldown, Identity, Sample, Scope};
 use super::api::{AuthFile, AuthStatus};
 use super::health::ProbeError;
 use super::priority::{self, Plan, Provider, Window};
@@ -25,11 +26,15 @@ pub fn spawn() -> Channels {
             if snapshot_tx.send(demo.snapshot.clone()).is_err() {
                 return;
             }
-            while let Ok(command) = command_rx.recv() {
-                if command == Command::Quit {
-                    break;
+            loop {
+                match command_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                    Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(command) => demo.handle(command),
+                    Err(mpsc::RecvTimeoutError::Timeout) if demo.snapshot.running => {
+                        demo.tick(Utc::now())
+                    }
+                    Err(_) => continue,
                 }
-                demo.handle(command);
                 if snapshot_tx.send(demo.snapshot.clone()).is_err() {
                     break;
                 }
@@ -146,6 +151,9 @@ struct Demo {
     probes: HashMap<String, Result<Window, ProbeError>>,
     snapshot: Snapshot,
     added: usize,
+    started: chrono::DateTime<Utc>,
+    cleared: std::collections::HashSet<String>,
+    sequence: usize,
 }
 
 impl Demo {
@@ -165,6 +173,9 @@ impl Demo {
                 ..Snapshot::default()
             },
             added: 0,
+            started: Utc::now(),
+            cleared: Default::default(),
+            sequence: 0,
         };
         demo.snapshot.sdk_version = "v8.1.23 (demo fixture)".into();
         demo.reload();
@@ -198,6 +209,7 @@ impl Demo {
             self.snapshot.models = self.models();
             self.sample_activity();
         } else {
+            self.snapshot.activity = Activity::default();
             self.snapshot.accounts.clear();
             self.snapshot.models.clear();
         }
@@ -210,7 +222,6 @@ impl Demo {
     }
 
     fn sample_activity(&mut self) {
-        use super::activity::{Activity, Identity, Sample};
         self.snapshot.known_models.insert(
             "claude".into(),
             CLAUDE_MODELS.iter().map(|m| m.to_string()).collect(),
@@ -225,7 +236,7 @@ impl Demo {
             until: now.to_rfc3339(),
             ..Activity::default()
         };
-        for (i, a) in self.snapshot.accounts.iter_mut().enumerate() {
+        for a in &mut self.snapshot.accounts {
             a.identity = format!("demo-{}", a.name);
             a.five_hour = Some(Window {
                 used_percent: 23.,
@@ -233,6 +244,18 @@ impl Demo {
                 exhausted: false,
             });
             activity.accounts.push(Identity {
+                cooldowns: Some(
+                    if a.name == "codex-night.json" && !self.cleared.contains(&a.index) {
+                        vec![Cooldown {
+                            scope: Scope::Credential,
+                            reason: "credential_quota".into(),
+                            retry_at: self.started + Duration::minutes(48),
+                            http_status: None,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                ),
                 models: Vec::new(),
                 auth_index: a.index.clone(),
                 identity: a.identity.clone(),
@@ -242,22 +265,6 @@ impl Demo {
                 config_index: -1,
                 key_index: -1,
             });
-            if i < 3 {
-                for n in 0..(8 + i) {
-                    activity.samples.push(Sample {
-                        auth_index: a.index.clone(),
-                        at: (now - Duration::minutes((n * 3 + i) as i64)).to_rfc3339(),
-                        failed: n == 3,
-                        tokens: 1200,
-                        model: if a.provider == "claude" {
-                            "claude-sonnet-4-5"
-                        } else {
-                            "gpt-5"
-                        }
-                        .into(),
-                    });
-                }
-            }
             self.snapshot
                 .credits
                 .entry(a.index.clone())
@@ -283,7 +290,19 @@ impl Demo {
             for (j, k) in g.keys.iter().enumerate() {
                 let is_claude = g.kind == super::Kind::Claude;
                 activity.accounts.push(Identity {
-                    models: Vec::new(),
+                    cooldowns: Some(if is_claude && j == 1 && !self.cleared.contains(&k.id) {
+                        vec![Cooldown {
+                            scope: Scope::Model {
+                                model_key: "claude-sonnet-4-5".into(),
+                            },
+                            reason: "quota".into(),
+                            retry_at: self.started + Duration::minutes(8),
+                            http_status: Some(429),
+                        }]
+                    } else {
+                        vec![]
+                    }),
+                    models: g.models.iter().map(|m| m.name.clone()).collect(),
                     auth_index: k.id.clone(),
                     identity: format!("demo-{}", k.id),
                     name: String::new(),
@@ -305,8 +324,49 @@ impl Demo {
                 compat += 1;
             }
         }
-        activity.samples.sort_by(|a, b| a.at.cmp(&b.at));
+        activity.samples = std::mem::take(&mut self.snapshot.activity.samples);
         self.snapshot.activity = activity;
+        if self.snapshot.activity.samples.is_empty() {
+            for offset in (0..48).rev() {
+                self.tick(
+                    now - Duration::seconds(if offset < 12 { offset * 4 } else { offset * 50 }),
+                );
+            }
+        }
+    }
+
+    fn tick(&mut self, now: chrono::DateTime<Utc>) {
+        let a = &mut self.snapshot.activity;
+        a.until = now.to_rfc3339();
+        a.samples.retain(|s| s.at > now - Duration::hours(1));
+        let candidates: Vec<_> = a
+            .accounts
+            .iter()
+            .filter(|i| {
+                !i.disabled
+                    && (matches!(i.name.as_str(), "claude-work.json" | "codex-team.json")
+                        || i.name.is_empty())
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        self.sequence += 1;
+        let target = candidates[self.sequence % candidates.len()];
+        let (client, model) = match target.provider.as_str() {
+            "claude" if target.name.is_empty() => (Client::OpenCode, "claude-sonnet-4-5"),
+            "claude" => (Client::Claude, "claude-opus-4-5"),
+            "codex" => (Client::Codex, "gpt-5"),
+            _ => (Client::Chat, "llama3.1:8b"),
+        };
+        a.samples.push(Sample {
+            client,
+            model: model.into(),
+            auth_index: target.auth_index.clone(),
+            at: now,
+            tokens: 225 + (self.sequence % 7) as i64 * 123,
+            failed: self.sequence.is_multiple_of(9) || target.active(now).next().is_some(),
+        });
     }
 
     fn rebalance(&mut self) -> Vec<String> {
@@ -375,14 +435,28 @@ impl Demo {
 
     fn handle(&mut self, command: Command) {
         match command {
+            Command::Theme(theme) => {
+                self.snapshot.theme = theme;
+                self.report("Demo appearance changed", false)
+            }
+            Command::ClearLocal { index, identity } => {
+                if !self.snapshot.activity.identity(&index).is_some_and(|a| {
+                    a.identity == identity && a.active(Utc::now()).next().is_some()
+                }) {
+                    return self.report("Account or cooldown changed", true);
+                }
+                self.cleared.insert(index);
+                self.refresh(vec!["Local timers cleared. No provider reset.".into()]);
+            }
             Command::OpenUsage { .. } => self.report(
                 "Demo: official Usage page confirmation accepted. No browser opened.",
                 false,
             ),
-            Command::CheckVersion => self.report(
-                "Demo: linked SDK v8.1.23; stable v8.1.24 available. No network request sent.",
-                false,
-            ),
+            Command::CheckVersion => {
+                self.snapshot.update_result =
+                    Some("Demo · Core v8.1.24 available. No network request sent.".into());
+                self.report("", false)
+            }
             Command::CheckAccounts(only) => {
                 let mut checked = 0;
                 let mut skipped = if only.is_none() {
@@ -565,6 +639,72 @@ mod tests {
     }
 
     #[test]
+    fn simulated_switches_and_local_clears_keep_their_identity_and_credits() {
+        let mut demo = Demo::new();
+        demo.handle(Command::Theme(super::super::Theme::Dark));
+        assert_eq!(demo.snapshot.theme, super::super::Theme::Dark);
+        let account = demo.snapshot.accounts[0].clone();
+        let switch = |identity| Command::AccountAction {
+            index: account.index.clone(),
+            identity,
+            action: "enabled".into(),
+            value: "true".into(),
+        };
+        demo.handle(switch("stale".into()));
+        assert!(demo.snapshot.error);
+        assert_eq!(
+            demo.snapshot.accounts[0].availability,
+            Availability::Enabled
+        );
+        demo.handle(switch(account.identity.clone()));
+        assert_eq!(
+            demo.snapshot.accounts[0].availability,
+            Availability::Disabled
+        );
+        let key = &demo
+            .snapshot
+            .providers
+            .iter()
+            .find(|g| g.keys.len() == 2)
+            .unwrap()
+            .keys[1];
+        let index = demo.snapshot.key_index(&key.id).unwrap();
+        let current = demo.snapshot.bound(&index).unwrap();
+        assert!(!current.active(Utc::now()).next().unwrap().account_wide());
+        let identity = current.identity.clone();
+        let credits = demo.snapshot.credits.clone();
+        let clear = |identity| Command::ClearLocal {
+            index: index.clone(),
+            identity,
+        };
+        demo.handle(clear("stale".into()));
+        assert!(demo.snapshot.error);
+        demo.handle(clear(identity));
+        assert!(!demo.snapshot.error);
+        demo.handle(Command::Refresh);
+        assert_eq!(
+            demo.snapshot
+                .bound(&index)
+                .unwrap()
+                .active(Utc::now())
+                .count(),
+            0
+        );
+        assert_eq!(demo.snapshot.credits, credits);
+        assert!(
+            demo.snapshot
+                .bound("codex-night.json")
+                .unwrap()
+                .active(Utc::now())
+                .next()
+                .unwrap()
+                .account_wide()
+        );
+        demo.handle(Command::Stop);
+        assert!(demo.snapshot.activity.samples.is_empty());
+    }
+
+    #[test]
     fn demo_checks_and_confirmed_resets_are_local_and_keep_priorities() {
         let mut demo = Demo::new();
         let priorities: Vec<_> = demo.files.iter().map(|a| a.priority).collect();
@@ -628,7 +768,7 @@ mod tests {
             ("lab@example.com", "Sign in again"),
             ("dev@example.com", "Limit reached"),
             ("team@example.com", "Usage unknown"),
-            ("night@example.com", "Paused"),
+            ("night@example.com", "Ready"),
             ("backup@example.com", "Disabled"),
         ] {
             assert!(

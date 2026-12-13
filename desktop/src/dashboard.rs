@@ -1,133 +1,47 @@
 use crate::{
-    Relay,
+    Filter, Page, Relay,
     ui::*,
-    worker::{Account, Availability, Command, Provider, forecast, short_time},
+    worker::{Account, Availability, Command, Credit, Provider, forecast, short_time},
 };
+use chrono::{DateTime, Utc};
 use gpui::{prelude::*, *};
 
+fn usable(credit: &Credit, now: DateTime<Utc>) -> bool {
+    credit.count > 0
+        && (credit.expires.is_empty()
+            || credit
+                .expires
+                .parse::<DateTime<Utc>>()
+                .is_ok_and(|t| t > now))
+}
+
 impl Relay {
-    pub fn activity_view(&self) -> Div {
-        let activity = &self.state.activity;
-        let routes = activity.samples.iter().rev().take(8).map(|sample| {
-            let time = chrono::DateTime::parse_from_rfc3339(&sample.at)
-                .map(|t| {
-                    t.with_timezone(&chrono::Local)
-                        .format("%H:%M:%S")
-                        .to_string()
-                })
-                .unwrap_or_else(|_| "Unknown".into());
-            row()
-                .child(label(time, 12., MUTED).font_family("Menlo"))
-                .child(
-                    label(self.state.route_name(&sample.auth_index), 13., INK)
-                        .flex_1()
-                        .truncate(),
-                )
-                .child(label(sample.model.clone(), 12., VIOLET).flex_1().truncate())
-                .child(if sample.failed {
-                    chip("Failed", Tone::Bad)
-                } else {
-                    chip("Success", Tone::Good)
-                })
-        });
-        panel().child(
-            section()
-                .child(
-                    row()
-                        .flex_wrap()
-                        .child(bold("Live routing", 16., INK))
-                        .child(div().flex_1())
-                        .child(label(activity.stats(None), 12., MUTED)),
-                )
-                .child(label(activity.scope(), 12., MUTED))
-                .child(label(
-                    "Completed attempts including retries · local time · updates every 5 seconds",
-                    12.,
-                    MUTED,
-                ))
-                .when_some(self.state.activity_error.clone(), |d, e| {
-                    d.child(label(e, 12., RED))
-                })
-                .when(activity.samples.is_empty(), |d| {
-                    d.child(label("No completed requests yet.", 13., MUTED))
-                })
-                .children(routes),
-        )
-    }
-
-    fn quota_row(&self, account: &Account, recent: bool, next: bool) -> Div {
-        let now = chrono::Utc::now();
-        let disabled = account.availability == Availability::Disabled;
-        let available = self
-            .state
-            .credits
-            .get(&account.index)
-            .filter(|c| c.known && c.identity == account.identity)
-            .map(|c| {
-                c.credits
-                    .iter()
-                    .fold(0i64, |n, c| n.saturating_add(c.count))
-            });
-        let heading = row()
-            .child(bold(account.label.clone(), 13., INK).flex_1().truncate())
-            .when(recent, |d| d.child(chip("Last used", Tone::Brand)))
-            .when(next, |d| d.child(chip("Likely next", Tone::Quiet)))
-            .when(disabled, |d| d.child(chip("Disabled", Tone::Quiet)))
-            .when(!disabled, |d| {
-                d.child(match available {
-                    Some(0) => chip("0 usable resets", Tone::Quiet),
-                    Some(1) => chip("1 reset", Tone::Good),
-                    Some(n) => chip(
-                        format!("{n} resets"),
-                        if n > 0 { Tone::Good } else { Tone::Quiet },
-                    ),
-                    None => chip("Resets unknown", Tone::Quiet),
-                })
-            });
-        let result = stack().gap(px(6.)).child(heading);
-        if disabled {
-            return result;
-        }
-        let (Some(u), Some(at)) = (&account.health.usage, account.checked_at) else {
-            return result.child(label(account.health.quota_text(), 12., MUTED));
-        };
-        if u.resets_at <= now {
-            return result.child(label("Reset reached. Refresh to check quota.", 12., MUTED));
-        }
-        let left = ((100. - u.used_percent) / 100.).clamp(0., 1.) as f32;
-        let color = if left < 0.1 {
-            RED
-        } else if left < 0.25 {
-            0xc78726
-        } else {
-            VIOLET
-        };
-        result
-            .child(
-                div().rounded_full().bg(rgb(LINE)).h(px(5.)).w_full().child(
-                    div()
-                        .rounded_full()
-                        .bg(rgb(color))
-                        .h_full()
-                        .w(relative(left)),
-                ),
-            )
-            .child(label(forecast(u.used_percent, u.resets_at, at), 12., INK))
-            .child(label(
-                format!(
-                    "Resets {} · checked {}",
-                    short_time(u.resets_at),
-                    short_time(at)
-                ),
-                11.,
-                MUTED,
-            ))
-    }
-
-    pub fn provider_summaries(&self) -> Div {
-        let oauth = Provider::ALL.into_iter().filter_map(|provider| {
-            let accounts: Vec<_> = self
-                .state
+    pub fn overview(&self, cx: &Context<Self>) -> Div {
+        let now = Utc::now();
+        let state = &self.state;
+        let entries = self.entries();
+        let issues = entries.iter().filter(|e| e.has_issue(state)).count();
+        let fresh = state.running && state.activity.fresh(now);
+        let timers = state
+            .activity
+            .accounts
+            .iter()
+            .flat_map(|a| a.active(now))
+            .count();
+        let known = fresh
+            && state
+                .activity
+                .accounts
+                .iter()
+                .all(|a| a.cooldowns.is_some());
+        let attempts = state
+            .activity
+            .samples
+            .iter()
+            .filter(|s| now - s.at < chrono::Duration::seconds(60))
+            .count();
+        let summaries = Provider::ALL.into_iter().filter_map(|provider| {
+            let accounts: Vec<_> = state
                 .accounts
                 .iter()
                 .filter(|a| a.provider == provider.name())
@@ -137,123 +51,314 @@ impl Relay {
             }
             let next = accounts
                 .iter()
-                .filter(|a| a.availability == Availability::Enabled && !a.health.has_issue())
-                .max_by_key(|a| a.priority)
-                .map(|a| &a.index);
-            let recent = self
-                .state
+                .copied()
+                .filter(|a| {
+                    a.availability == Availability::Enabled
+                        && !a.health.has_issue()
+                        && state
+                            .bound(&a.index)
+                            .is_some_and(|i| !i.active(now).any(|t| t.account_wide()))
+                })
+                .max_by_key(|a| a.priority);
+            let last = state
                 .activity
                 .samples
                 .iter()
                 .rev()
-                .find(|s| accounts.iter().any(|a| a.index == s.auth_index))
-                .map(|s| &s.auth_index);
-            let title = crate::accounts::provider_title(provider.name());
-            let heading =
+                .find_map(|s| accounts.iter().copied().find(|a| a.index == s.auth_index));
+            let selected = next.or(last);
+            let active = accounts
+                .iter()
+                .filter_map(|a| state.bound(&a.index))
+                .flat_map(|i| i.active(now))
+                .min_by_key(|t| t.retry_at);
+            let mut summary = section().child(
                 row()
-                    .child(bold(title, 16., INK))
-                    .child(label("Weekly quota", 12., MUTED));
-            Some(
-                panel()
-                    .child(heading.px(px(18.)).py(px(12.)))
-                    .children(accounts.iter().map(|a| {
-                        section().child(self.quota_row(
-                            a,
-                            recent == Some(&a.index),
-                            next == Some(&a.index),
-                        ))
-                    })),
-            )
-        });
-        let api = self.state.providers.iter().map(|group| {
-            let indices: Vec<_> = group
-                .keys
-                .iter()
-                .filter_map(|k| self.state.key_index(&k.id))
-                .collect();
-            let recent = self
-                .state
-                .activity
-                .samples
-                .iter()
-                .rev()
-                .find(|s| indices.contains(&s.auth_index));
-            let status = if !group.enabled {
-                "Disabled".into()
-            } else if let Some(s) = recent {
-                format!("Last used {}", self.state.route_name(&s.auth_index))
+                    .child(glyph(
+                        &crate::accounts::provider_title(provider.name()),
+                        VIOLET,
+                    ))
+                    .child(bold(
+                        crate::accounts::provider_title(provider.name()),
+                        15.,
+                        INK,
+                    ))
+                    .child(label(format!("{} OAuth", accounts.len()), 12., MUTED))
+                    .child(div().flex_1())
+                    .when_some(active, |d, t| {
+                        d.child(chip(format!("Cooldown · {}", t.remaining(now)), Tone::Warn))
+                    }),
+            );
+            let same = last.zip(next).is_some_and(|(a, b)| a.index == b.index);
+            let rows = if same {
+                vec![("Last used · Likely next", next)]
             } else {
-                "No recent requests".into()
+                vec![("Last used", last), ("Likely next", next)]
             };
-            panel().child(
-                section()
+            for (title, account) in rows {
+                summary = summary.child(
+                    row()
+                        .child(label(title, 12., MUTED).w(px(if same { 130. } else { 82. })))
+                        .child(
+                            label(
+                                account.map_or("—", |a| a.label.as_str()).to_owned(),
+                                13.,
+                                INK,
+                            )
+                            .flex_1()
+                            .truncate(),
+                        )
+                        .when_some(account, |d, a| d.child(self.quota_summary(a, now))),
+                );
+            }
+            if let Some(a) = selected
+                && let Some(u) = &a.health.usage
+                && let Some(at) = a.checked_at
+                && u.resets_at > now
+            {
+                summary = summary.child(label(
+                    format!(
+                        "{} · {}",
+                        if same {
+                            "Weekly"
+                        } else if next.is_some() {
+                            "Likely next"
+                        } else {
+                            "Last used"
+                        },
+                        forecast(u.used_percent, u.resets_at, at)
+                    ),
+                    12.,
+                    MUTED,
+                ));
+            }
+            Some(summary)
+        });
+        let api = state.providers.iter().filter(|g| g.enabled).count();
+        let recent_key = state.activity.samples.iter().rev().find(|s| {
+            state
+                .activity
+                .identity(&s.auth_index)
+                .is_some_and(|a| a.name.is_empty())
+        });
+        stack()
+            .flex_shrink_0()
+            .gap(px(16.))
+            .when(state.error || state.config_error.is_some(), |d| {
+                d.child(notice(
+                    "Relay needs attention. See Settings for details.",
+                    Tone::Bad,
+                ))
+            })
+            .child(
+                panel()
                     .child(
                         row()
-                            .child(bold(group.name.clone(), 15., INK).flex_1().truncate())
-                            .child(chip("API key", Tone::Quiet)),
+                            .p(px(16.))
+                            .flex_wrap()
+                            .child(bold(format!("{} accounts", entries.len()), 16., INK))
+                            .child(chip(
+                                format!("{issues} need attention"),
+                                if issues > 0 { Tone::Warn } else { Tone::Good },
+                            ))
+                            .child(div().flex_1())
+                            .child(button(
+                                "overview-accounts",
+                                if issues > 0 {
+                                    "Review issues"
+                                } else {
+                                    "Accounts"
+                                },
+                                "Accounts",
+                                true,
+                                move |v, w, cx| {
+                                    v.filter = if issues > 0 {
+                                        Filter::Issues
+                                    } else {
+                                        Filter::All
+                                    };
+                                    v.navigate(Page::Accounts, w, cx)
+                                },
+                                cx,
+                            )),
                     )
-                    .child(label(status, 13., INK))
-                    .child(label(
-                        "Weekly quota and resets unavailable for API keys.",
-                        12.,
-                        MUTED,
-                    )),
+                    .children(summaries)
+                    .when(!state.providers.is_empty(), |d| {
+                        d.child(
+                            section().child(
+                                row()
+                                    .child(bold("API providers", 14., INK))
+                                    .child(label(format!("{api} enabled"), 12., MUTED))
+                                    .when_some(recent_key, |d, s| {
+                                        d.child(
+                                            label(
+                                                format!(
+                                                    "Last used · {}",
+                                                    state.route_name(&s.auth_index)
+                                                ),
+                                                12.,
+                                                INK,
+                                            )
+                                            .flex_1()
+                                            .truncate(),
+                                        )
+                                    }),
+                            ),
+                        )
+                    })
+                    .when(entries.is_empty(), |d| {
+                        d.child(section().child(label(
+                            if state.running {
+                                "Add a sign-in or API provider in Accounts."
+                            } else {
+                                "OAuth accounts load while the proxy runs."
+                            },
+                            13.,
+                            MUTED,
+                        )))
+                    }),
             )
-        });
-        stack().gap(px(12.)).children(oauth).children(api)
+            .child(
+                panel().child(
+                    row()
+                        .flex_wrap()
+                        .p(px(16.))
+                        .child(bold(
+                            if fresh {
+                                format!("{attempts} attempts · 60s")
+                            } else if state.running {
+                                "Activity unavailable".into()
+                            } else {
+                                "Activity paused".into()
+                            },
+                            14.,
+                            INK,
+                        ))
+                        .when(state.running, |d| {
+                            d.child(chip(
+                                if known {
+                                    format!("{timers} cooldowns")
+                                } else {
+                                    "Cooldowns unknown".into()
+                                },
+                                if known && timers > 0 {
+                                    Tone::Warn
+                                } else {
+                                    Tone::Quiet
+                                },
+                            ))
+                        })
+                        .child(div().flex_1())
+                        .child(button(
+                            "overview-routing",
+                            "Live routing",
+                            "Live routing",
+                            true,
+                            |v, w, cx| v.navigate(Page::Routing, w, cx),
+                            cx,
+                        )),
+                ),
+            )
     }
 
-    pub fn request_strip(&self, index: &str) -> Div {
-        let recent = self.state.activity.recent(index);
-        let recent: Vec<_> = recent.into_iter().rev().take(24).collect();
-        stack()
-            .gap(px(5.))
-            .child(row().gap(px(3.)).w_full().children((0..24).map(|i| {
-                let color = match recent.get(23 - i) {
-                    Some(s) if s.failed => RED,
-                    Some(_) => 0x239b68,
-                    None => LINE,
-                };
-                div().flex_1().h(px(9.)).rounded(px(2.)).bg(rgb(color))
-            })))
-            .child(label(
-                "Latest 24 attempts · green success · red failure · gray empty",
-                11.,
+    fn quota_summary(&self, a: &Account, now: DateTime<Utc>) -> Div {
+        let quota = a
+            .health
+            .usage
+            .as_ref()
+            .filter(|u| u.resets_at > now)
+            .map_or("Quota unknown".into(), |u| {
+                format!("{:.0}% left", 100. - u.used_percent)
+            });
+        let resets = self
+            .state
+            .credits
+            .get(&a.index)
+            .filter(|c| {
+                c.known
+                    && c.identity == a.identity
+                    && self
+                        .state
+                        .bound(&a.index)
+                        .is_some_and(|i| i.identity == a.identity && !i.disabled)
+            })
+            .map(|c| {
+                c.credits
+                    .iter()
+                    .filter(|r| usable(r, now))
+                    .fold(0i64, |n, r| n.saturating_add(r.count))
+            });
+        row().child(bold(quota, 12., VIOLET)).child(
+            label(
+                resets.map_or("Resets unknown".into(), |n| format!("{n} resets")),
+                12.,
                 MUTED,
-            ))
-            .child(label(self.state.activity.stats(Some(index)), 12., MUTED))
-            .child(label(self.state.activity.scope(), 11., MUTED))
+            )
+            .w(px(98.)),
+        )
     }
-
     pub fn oauth_controls(&self, index: usize, a: &Account, cx: &Context<Self>) -> Div {
-        let enabled = self.state.running && !self.state.busy && !a.identity.is_empty();
+        let enabled = self.state.running
+            && !self.state.busy
+            && self
+                .state
+                .bound(&a.index)
+                .is_some_and(|i| !a.identity.is_empty() && i.identity == a.identity);
         let mut controls = row().flex_wrap().gap(px(6.));
         for (i, title, action, value) in [
             (0, "Edit label", "label", "".to_string()),
-            (
-                1,
-                if a.availability == Availability::Disabled {
-                    "Enable"
-                } else {
-                    "Disable"
-                },
-                "enabled",
-                (a.availability == Availability::Enabled).to_string(),
-            ),
             (2, "Delete", "delete", a.name.clone()),
         ] {
             let account = a.clone();
-            let title = title.to_string();
-            let button_title = title.clone();
-            controls=controls.child(button(("oauth-action",index*10+i),button_title,"",enabled,move|v,window,cx|{
-                let command=Command::AccountAction{index:account.index.clone(),identity:account.identity.clone(),action:action.into(),value:value.clone()};
-                let detail=if action=="delete"{"Deletes only this Relay sign-in. This cannot be undone. Sign in again to restore access."}else{"Changes only this Relay sign-in."};
-                v.open_action(format!("{title}: {}",account.label),detail.into(),account.name.clone(),command,window,cx);
-            },cx));
+            let detail = if action == "delete" {
+                "Delete only this Relay sign-in. Sign in again to restore access."
+            } else {
+                "Change the label for this Relay sign-in."
+            };
+            controls = controls.child(button(
+                ("oauth-action", index * 10 + i),
+                title,
+                "",
+                enabled,
+                move |v, window, cx| {
+                    let command = Command::AccountAction {
+                        index: account.index.clone(),
+                        identity: account.identity.clone(),
+                        action: action.into(),
+                        value: value.clone(),
+                    };
+                    v.open_action(
+                        format!("{title} · {}", account.label),
+                        detail.into(),
+                        account.name.clone(),
+                        command,
+                        window,
+                        cx,
+                    );
+                },
+                cx,
+            ));
         }
         if let Some(provider) = Provider::parse(&a.provider) {
             let account = a.clone();
-            controls=controls.child(button(("relink",index),"Relink","",enabled,move|v,w,cx|v.open_action(format!("Relink {}",account.label),"The browser will ask you to sign in. Use this same provider account. A different account creates another sign-in.".into(),account.name.clone(),Command::Login(provider),w,cx),cx));
+            let detail = "Sign in with this same account in the browser. A different account creates another sign-in.";
+            controls = controls.child(button(
+                ("relink", index),
+                "Relink",
+                "",
+                enabled,
+                move |v, w, cx| {
+                    v.open_action(
+                        format!("Relink {}", account.label),
+                        detail.into(),
+                        String::new(),
+                        Command::Login(provider),
+                        w,
+                        cx,
+                    )
+                },
+                cx,
+            ));
         }
         let check_index = a.index.clone();
         controls = controls.child(button(
@@ -266,8 +371,21 @@ impl Relay {
         ));
         let mut content = stack()
             .gap(px(9.))
-            .child(self.request_strip(&a.index))
             .child(controls)
+            .when_some(a.checked_at, |d, at| {
+                d.child(label(format!("Checked {}", short_time(at)), 12., MUTED))
+                    .when_some(a.health.usage.as_ref(), |d, u| {
+                        d.child(label(
+                            if u.resets_at > Utc::now() {
+                                forecast(u.used_percent, u.resets_at, at)
+                            } else {
+                                "Reset reached. Check quota again.".into()
+                            },
+                            12.,
+                            MUTED,
+                        ))
+                    })
+            })
             .when_some(self.state.checks.get(&a.index), |d, n| {
                 d.child(label(n.clone(), 12., MUTED))
             })
@@ -286,19 +404,30 @@ impl Relay {
                 12.,
                 MUTED,
             ));
-        if let Some(credits) = self.state.credits.get(&a.index).filter(|c| c.known) {
+        if let Some(credits) = self
+            .state
+            .credits
+            .get(&a.index)
+            .filter(|c| c.known && enabled && c.identity == a.identity)
+        {
             content = content.child(label(
                 format!(
                     "Usable reset credits: {}",
                     credits
                         .credits
                         .iter()
+                        .filter(|c| usable(c, Utc::now()))
                         .fold(0_i64, |sum, c| sum.saturating_add(c.count))
                 ),
                 13.,
                 INK,
             ));
-            for (i, credit) in credits.credits.iter().enumerate() {
+            for (i, credit) in credits
+                .credits
+                .iter()
+                .filter(|c| usable(c, Utc::now()))
+                .enumerate()
+            {
                 let account = a.clone();
                 let credit = credit.clone();
                 let detail = format!(
@@ -348,7 +477,28 @@ impl Relay {
         }
         if a.provider == "claude" {
             let account = a.clone();
-            content=content.child(button(("usage-page",index),"Open official Usage page","",enabled,move|v,w,cx|v.open_action(format!("Usage page for {}",account.label),"Opens claude.ai/settings/usage. Verify the browser is signed into this account before using a reset. No Relay credentials are sent to the browser.".into(),account.name.clone(),Command::OpenUsage{index:account.index.clone(),identity:account.identity.clone()},w,cx),cx));
+            let detail = "Open claude.ai/settings/usage. Verify the account in the browser before using a reset. Relay sends no credentials to the browser.";
+            content = content.child(button(
+                ("usage-page", index),
+                "Open official Usage page",
+                "",
+                enabled,
+                move |v, w, cx| {
+                    let command = Command::OpenUsage {
+                        index: account.index.clone(),
+                        identity: account.identity.clone(),
+                    };
+                    v.open_action(
+                        format!("Usage page for {}", account.label),
+                        detail.into(),
+                        String::new(),
+                        command,
+                        w,
+                        cx,
+                    )
+                },
+                cx,
+            ));
         }
         content
     }

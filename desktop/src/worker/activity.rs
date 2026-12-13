@@ -19,14 +19,116 @@ pub struct Activity {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Sample {
     pub auth_index: String,
-    pub at: String,
+    #[serde(deserialize_with = "timestamp")]
+    pub at: DateTime<Utc>,
+    #[serde(default)]
+    pub client: Client,
     pub failed: bool,
     pub tokens: i64,
     pub model: String,
 }
 
+fn timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
+    String::deserialize(d)?
+        .parse()
+        .map_err(serde::de::Error::custom)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+pub enum Client {
+    Codex,
+    #[serde(rename = "Claude Code")]
+    Claude,
+    OpenCode,
+    #[serde(rename = "curl")]
+    Curl,
+    #[serde(rename = "Chat Completions")]
+    Chat,
+    Messages,
+    Responses,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl Client {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+            Self::OpenCode => "OpenCode",
+            Self::Curl => "curl",
+            Self::Chat => "Chat Completions",
+            Self::Messages => "Messages",
+            Self::Responses => "Responses",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "scope", rename_all = "lowercase")]
+pub enum Scope {
+    Credential,
+    Model { model_key: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Cooldown {
+    #[serde(flatten)]
+    pub scope: Scope,
+    pub reason: String,
+    #[serde(deserialize_with = "timestamp")]
+    pub retry_at: DateTime<Utc>,
+    pub http_status: Option<u16>,
+}
+
+impl Cooldown {
+    pub fn account_wide(&self) -> bool {
+        matches!(self.scope, Scope::Credential)
+    }
+    pub fn remaining(&self, now: DateTime<Utc>) -> String {
+        let remaining = self.retry_at - now;
+        let seconds = remaining.num_seconds().max(0) + i64::from(remaining.subsec_nanos() > 0);
+        if seconds >= 3600 {
+            format!(
+                "{}h {:02}m {:02}s",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        } else {
+            format!("{}m {:02}s", seconds / 60, seconds % 60)
+        }
+    }
+    pub fn detail(&self, now: DateTime<Utc>) -> String {
+        let target = match &self.scope {
+            Scope::Credential => "All models",
+            Scope::Model { model_key } => model_key.as_str(),
+        };
+        let status = self
+            .http_status
+            .map_or(String::new(), |n| format!(" · HTTP {n}"));
+        format!(
+            "{target} · {}{status} · retry in {}",
+            self.reason.replace('_', " "),
+            self.remaining(now)
+        )
+    }
+}
+
+impl Identity {
+    pub fn active(&self, now: DateTime<Utc>) -> impl Iterator<Item = &Cooldown> {
+        self.cooldowns
+            .iter()
+            .flatten()
+            .filter(move |c| c.retry_at > now)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Identity {
+    pub cooldowns: Option<Vec<Cooldown>>,
     #[serde(default, deserialize_with = "model_list")]
     pub models: Vec<String>,
     pub auth_index: String,
@@ -67,11 +169,14 @@ fn null_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Credit>, D::E
 }
 
 impl Activity {
-    pub fn recent(&self, index: &str) -> Vec<&Sample> {
-        self.samples
-            .iter()
-            .filter(|s| s.auth_index == index)
-            .collect()
+    pub fn identity(&self, index: &str) -> Option<&Identity> {
+        self.accounts.iter().find(|a| a.auth_index == index)
+    }
+
+    pub fn fresh(&self, now: DateTime<Utc>) -> bool {
+        self.until
+            .parse::<DateTime<Utc>>()
+            .is_ok_and(|at| (0..=15).contains(&(now - at).num_seconds()))
     }
 
     pub fn scope(&self) -> String {
@@ -110,6 +215,12 @@ impl Activity {
 }
 
 impl Snapshot {
+    pub fn bound(&self, index: &str) -> Option<&Identity> {
+        self.activity
+            .identity(index)
+            .filter(|_| self.running && self.activity.fresh(Utc::now()))
+    }
+
     pub fn route_name(&self, index: &str) -> String {
         if let Some(a) = self.accounts.iter().find(|a| a.index == index) {
             return format!("{} / {}", a.provider, a.label);
@@ -251,6 +362,8 @@ impl Worker {
             }
             Err(e) => {
                 self.snapshot.activity = Activity::default();
+                self.snapshot.credits.clear();
+                self.snapshot.checks.clear();
                 self.snapshot.activity_error = Some(format!("Request history unavailable: {e}"));
                 self.emit();
             }
@@ -309,6 +422,19 @@ impl Worker {
                 .iter()
                 .find(|i| i.name == a.name)
             {
+                if !a.identity.is_empty() && a.identity != i.identity {
+                    a.checked_at = None;
+                    a.five_hour = None;
+                    a.health.usage = None;
+                    a.health.quota = health::Check::Unknown(health::Unknown::NotChecked);
+                    a.health.auth = health::Check::Unknown(health::Unknown::NotChecked);
+                    self.snapshot.checks.remove(&a.index);
+                }
+                a.availability = if i.disabled {
+                    super::Availability::Disabled
+                } else {
+                    super::Availability::Enabled
+                };
                 a.index = i.auth_index.clone();
                 a.identity = i.identity.clone();
             }
@@ -354,9 +480,40 @@ impl Worker {
             ))
         }
         .await;
+        self.snapshot.update_result =
+            Some(result.unwrap_or_else(|e| format!("Update check failed. {e}")));
+        self.report("", false);
+    }
+
+    pub(super) async fn clear_local(&mut self, index: String, identity: String) {
+        let Ok(api) = self.api() else {
+            return self.report("Proxy unavailable", true);
+        };
+        self.busy("Clearing local cooldown");
+        let body = json!({
+            "auth_index":index,
+            "identity":identity,
+            "action":"clear-local",
+            "confirm":format!("clear-local:{index}")
+        });
+        let result = api.relay_post("/relay/account", body).await;
+        self.poll_activity().await;
         match result {
-            Ok(v) => self.report(v, false),
-            Err(e) => self.report(format!("Update check failed: {e}"), true),
+            Err(e) => self.report(format!("Could not clear local cooldown. {e}"), true),
+            Ok(_) => match self
+                .snapshot
+                .bound(&index)
+                .filter(|a| a.identity == identity && a.cooldowns.is_some())
+            {
+                Some(a) => {
+                    let remaining = a.active(Utc::now()).count();
+                    self.report(
+                        format!("Local reset complete. {remaining} timers remain. Provider quota unchanged."),
+                        false,
+                    )
+                }
+                None => self.report("Local reset sent. Remaining timers unavailable.", true),
+            },
         }
     }
 
@@ -367,19 +524,38 @@ impl Worker {
         action: String,
         value: String,
     ) {
-        let result=async {
-            let api=self.api()?;
-            let body=json!({"auth_index":index,"identity":identity,"action":action,"label":value,"confirm":value,"disabled":value=="true"});
-            api.relay_post("/relay/account",body).await.map_err(|e|e.to_string())?;
-            let files=api.auth_files().await.map_err(|e|e.to_string())?;
-            self.snapshot.accounts=files.iter().map(|f|{
-                let mut next=Account::view(f,None,Utc::now());
-                if let Some(old)=self.snapshot.accounts.iter().find(|a|a.index==next.index&&a.availability==next.availability){next.health=old.health.clone();next.five_hour=old.five_hour;next.checked_at=old.checked_at;}
-                next
-            }).collect();
-            self.poll_activity().await;
-            Ok::<_,String>(())
-        }.await;
+        self.busy("Saving account");
+        let result =
+            async {
+                let api = self.api()?;
+                let body = json!({
+                    "auth_index":index,"identity":identity,"action":action,
+                    "label":value,"confirm":value,"disabled":value=="true"
+                });
+                api.relay_post("/relay/account", body)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let files = api.auth_files().await.map_err(|e| e.to_string())?;
+                self.snapshot.accounts =
+                    files
+                        .iter()
+                        .map(|f| {
+                            let mut next = Account::view(f, None, Utc::now());
+                            if let Some(old) = self.snapshot.accounts.iter().find(|a| {
+                                a.index == next.index && a.availability == next.availability
+                            }) {
+                                next.identity = old.identity.clone();
+                                next.health = old.health.clone();
+                                next.five_hour = old.five_hour;
+                                next.checked_at = old.checked_at;
+                            }
+                            next
+                        })
+                        .collect();
+                self.poll_activity().await;
+                Ok::<_, String>(())
+            }
+            .await;
         match result {
             Ok(()) => self.report("Account saved", false),
             Err(e) => self.report(format!("Account change failed: {e}"), true),
@@ -537,6 +713,39 @@ impl Worker {
 mod tests {
     use super::*;
     use chrono::Duration;
+    #[test]
+    fn cooldowns_are_optional_scoped_and_expire_at_the_absolute_deadline() {
+        let now = Utc::now();
+        let mut raw = json!({"auth_index":"idx","identity":"safe","name":"","provider":"claude","disabled":false,"config_index":0,"key_index":-1});
+        let parse = |v: &serde_json::Value| serde_json::from_value::<Identity>(v.clone()).unwrap();
+        assert!(parse(&raw).cooldowns.is_none());
+        raw["cooldowns"] = json!([]);
+        assert_eq!(parse(&raw).cooldowns, Some(vec![]));
+        raw["cooldowns"] = json!([
+            {"scope":"credential","reason":"credential_quota","retry_at":(now+Duration::seconds(1)).to_rfc3339()},
+            {"scope":"model","model_key":"only-this","reason":"quota","http_status":429,"retry_at":(now+Duration::milliseconds(1500)).to_rfc3339(),"remaining_seconds":900}
+        ]);
+        let account = parse(&raw);
+        assert!(account.active(now).next().unwrap().account_wide());
+        let later = now + Duration::seconds(1);
+        let model = account.active(later).next().unwrap();
+        assert!(!model.account_wide());
+        assert_eq!(
+            model.detail(later),
+            "only-this · quota · HTTP 429 · retry in 0m 01s"
+        );
+        assert_eq!(
+            account.active(now + Duration::milliseconds(1500)).count(),
+            0
+        );
+        let activity = Activity {
+            until: now.to_rfc3339(),
+            ..Default::default()
+        };
+        assert!(activity.fresh(now));
+        assert!(!activity.fresh(now + Duration::seconds(16)));
+    }
+
     #[test]
     fn versions_compare_numerically() {
         assert!(release_message("v8.1.9", "v8.1.10").contains("available"));

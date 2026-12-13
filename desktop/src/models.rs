@@ -3,8 +3,8 @@ use gpui::{prelude::*, *};
 use crate::Relay;
 use crate::field::{FieldId, TextField};
 use crate::ui::{
-    INK, LINE, MUTED, RED, Tone, VIOLET, bold, button, chip, filled, glyph, label, notice, panel,
-    row, section, segment, stack,
+    INK, LINE, MUTED, RED, Tone, VIOLET, bold, button, chip, filled, glyph, label, paint, panel,
+    row, section, segment, settings_link, stack,
 };
 use crate::worker::{Alias, Edit, Provider, STOP_TO_SAVE, Snapshot};
 
@@ -16,7 +16,16 @@ pub enum Scope {
     Group(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Pane {
+    #[default]
+    Clients,
+    Switches,
+    Advanced,
+}
+
 pub struct ModelsDraft {
+    pub pane: Pane,
     scope: Scope,
     scope_name: String,
     aliases: Vec<Alias>,
@@ -33,6 +42,7 @@ pub struct ModelsDraft {
 impl ModelsDraft {
     pub fn new(cx: &mut App) -> ModelsDraft {
         ModelsDraft {
+            pane: Pane::Clients,
             scope: Scope::OAuth(Provider::Claude),
             scope_name: String::new(),
             aliases: Vec::new(),
@@ -109,6 +119,10 @@ fn scope_title(scope: &Scope, state: &Snapshot) -> String {
 
 impl Relay {
     fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if self.models.dirty {
+            self.models.error = Some("Save or revert your edits before changing providers.".into());
+            return cx.notify();
+        }
         self.models.scope_name = scope_title(&scope, &self.state);
         self.models.scope = scope;
         self.models.error = None;
@@ -212,13 +226,22 @@ impl Relay {
             .filter(|id| id.to_lowercase().contains(&search))
             .collect();
         let empty = if !self.state.running {
-            "Start the proxy to load live models."
+            "Start the proxy in Settings to load model IDs."
         } else if self.state.models.is_empty() {
             "Link an account to load available models."
         } else {
             "No matching models."
         };
         panel()
+            .child(
+                label(
+                    "Copy a model ID into your client. Filter by name to find it.",
+                    13.,
+                    MUTED,
+                )
+                .px(px(18.))
+                .pt(px(14.)),
+            )
             .child(
                 row()
                     .p(px(14.))
@@ -238,13 +261,13 @@ impl Relay {
                 let value = id.clone();
                 row()
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(paint(LINE))
                     .px(px(18.))
                     .py(px(8.))
                     .child(label(id.clone(), 14., INK).flex_1().truncate())
                     .child(button(
                         ("copy", i),
-                        "Copy",
+                        "Copy ID",
                         "copy",
                         !self.state.demo,
                         move |v, _, cx| v.copy(&value, cx),
@@ -307,16 +330,58 @@ impl Relay {
         names.extend(disabled.clone());
         names.sort();
         names.dedup();
-        section().child(bold("Model switches",14.,INK)).child(label("Changes save while stopped. Off hides the source and its aliases, including key overrides. Switch On to undo.",12.,MUTED))
-            .when(names.is_empty(),|d|d.child(label("Start once to load OAuth models, or add a model below.",12.,MUTED)))
-            .children(names.into_iter().enumerate().map(|(i,name)|{
-                let enabled=!disabled.contains(&name);let scope=scope.clone();let model=name.clone();
-                let excluded=enabled&&exclusions.iter().any(|p|p.strip_suffix('*').map_or(p==&name,|prefix|name.starts_with(prefix)));
-                row().child(label(name,13.,INK).flex_1().truncate()).child(button(("model-switch",i),if excluded{"Off · existing rule"}else if enabled{"On · turn off"}else{"Off · undo"},"",self.can_edit()&&!self.models.dirty&&!excluded,move|v,_,cx|{
-                    let (group,provider)=match &scope{Scope::OAuth(p)=>(None,*p),Scope::Group(id)=>(Some(id.clone()),Provider::Claude)};
-                    let edit=Edit::ToggleModel{group,provider,model:model.clone(),enabled:!enabled};
-                    let request=v.send_edit(edit,v.state.revision,cx);v.models.request=Some(request);
-                },cx))
+        section()
+            .child(bold("Model switches", 14., INK))
+            .child(label(
+                "Turn a model off to hide it and its aliases. Turn it on to restore them.",
+                12.,
+                MUTED,
+            ))
+            .when(names.is_empty(), |d| {
+                d.child(label(
+                    "Start once to load models, or add a model in Advanced.",
+                    12.,
+                    MUTED,
+                ))
+            })
+            .children(names.into_iter().enumerate().map(|(i, name)| {
+                let enabled = !disabled.contains(&name);
+                let scope = scope.clone();
+                let model = name.clone();
+                let excluded = enabled
+                    && exclusions.iter().any(|p| {
+                        p.strip_suffix('*')
+                            .map_or(p == &name, |prefix| name.starts_with(prefix))
+                    });
+                row()
+                    .child(label(name, 13., INK).flex_1().truncate())
+                    .child(button(
+                        ("model-switch", i),
+                        if excluded {
+                            "Off · existing rule"
+                        } else if enabled {
+                            "On · turn off"
+                        } else {
+                            "Off · turn on"
+                        },
+                        "",
+                        self.can_edit() && !self.models.dirty && !excluded,
+                        move |v, _, cx| {
+                            let (group, provider) = match &scope {
+                                Scope::OAuth(p) => (None, *p),
+                                Scope::Group(id) => (Some(id.clone()), Provider::Claude),
+                            };
+                            let edit = Edit::ToggleModel {
+                                group,
+                                provider,
+                                model: model.clone(),
+                                enabled: !enabled,
+                            };
+                            let request = v.send_edit(edit, v.state.revision, cx);
+                            v.models.request = Some(request);
+                        },
+                        cx,
+                    ))
             }))
     }
 
@@ -334,14 +399,40 @@ impl Relay {
         );
         let oauth = draft.alias_required();
         let can_save = self.can_edit() && draft.dirty && draft.request.is_none();
-        panel()
+        let group = match &draft.scope {
+            Scope::Group(id) => self.state.providers.iter().find(|g| &g.id == id),
+            Scope::OAuth(_) => None,
+        };
+        let bindings = self
+            .state
+            .activity
+            .accounts
+            .iter()
+            .filter(|id| match &draft.scope {
+                Scope::OAuth(p) => !id.name.is_empty() && id.provider == p.name(),
+                Scope::Group(_) => group.is_some_and(|g| {
+                    g.keys
+                        .iter()
+                        .any(|k| self.state.key_index(&k.id).as_ref() == Some(&id.auth_index))
+                }),
+            });
+        let now = chrono::Utc::now();
+        let controls = panel()
             .child(
                 stack()
                     .p(px(18.))
                     .gap(px(10.))
                     .child(
                         row()
-                            .child(bold("Model aliases", 16., INK))
+                            .child(bold(
+                                if draft.pane == Pane::Switches {
+                                    "Turn models on or off"
+                                } else {
+                                    "Aliases and exclusions"
+                                },
+                                16.,
+                                INK,
+                            ))
                             .child(div().flex_1())
                             .when(draft.dirty, |d| d.child(chip("Unsaved", Tone::Warn))),
                     )
@@ -364,12 +455,39 @@ impl Relay {
                         }),
                     )),
             )
-            .child(self.model_switches(cx))
             .when(self.state.running, |d| {
-                d.child(section().child(notice(STOP_TO_SAVE, Tone::Warn)))
-            })
-            .child(
+                d.child(
+                    section()
+                        .child(
+                            row()
+                                .child(label(STOP_TO_SAVE, 13., MUTED).flex_1())
+                                .child(settings_link("models-settings", cx)),
+                        )
+                        .when(
+                            !self.state.activity.fresh(now)
+                                || bindings.clone().any(|i| i.cooldowns.is_none()),
+                            |d| d.child(label("Local cooldowns unavailable", 12., MUTED)),
+                        )
+                        .when(self.state.activity.fresh(now), |d| {
+                            d.child(crate::routing::cooldown_list(&self.state, now, bindings))
+                        }),
+                )
+            });
+        if draft.pane == Pane::Switches {
+            return controls
+                .when(draft.dirty, |d| {
+                    d.child(
+                        label("Save or revert changes in Advanced first.", 13., RED).px(px(18.)),
+                    )
+                })
+                .when_some(draft.error.clone(), |d, e| {
+                    d.child(label(e, 13., RED).px(px(18.)))
+                })
+                .child(self.model_switches(cx));
+        }
+        controls.child(
                 section()
+                    .child(bold("Example · claude-sonnet-4-5 → sonnet",13.,INK))
                     .child(label(
                         if oauth {
                             "New aliases keep the original model name available."
@@ -448,7 +566,7 @@ impl Relay {
                     section()
                         .child(bold("Hidden models", 12., MUTED))
                         .child(label(
-                            "The proxy hides these models for this sign-in. End with * to match a prefix.",
+                            "Hide a model for this provider. Use gpt-5-* to hide every ID with that prefix.",
                             12.,
                             MUTED,
                         ))
@@ -518,9 +636,31 @@ impl Relay {
     }
 
     pub fn models_view(&self, window: &Window, cx: &Context<Self>) -> Vec<AnyElement> {
-        vec![
-            self.live_models(window, cx).into_any_element(),
-            self.alias_editor(window, cx).into_any_element(),
-        ]
+        let pane = self.models.pane;
+        let tabs = row().flex_wrap().flex_shrink_0().children(
+            [
+                (Pane::Clients, "Copy client IDs"),
+                (Pane::Switches, "Provider switches"),
+                (Pane::Advanced, "Advanced"),
+            ]
+            .map(|(p, title)| {
+                segment(
+                    title,
+                    title,
+                    pane == p,
+                    move |v, w, cx| {
+                        v.models.pane = p;
+                        v.focus.focus(w, cx);
+                        cx.notify()
+                    },
+                    cx,
+                )
+            }),
+        );
+        let content = match pane {
+            Pane::Clients => self.live_models(window, cx),
+            _ => self.alias_editor(window, cx),
+        };
+        vec![tabs.into_any_element(), content.into_any_element()]
     }
 }

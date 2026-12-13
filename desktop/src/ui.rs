@@ -2,13 +2,44 @@ use gpui::{prelude::*, *};
 
 use crate::Relay;
 
-pub const INK: u32 = 0x202034;
-pub const MUTED: u32 = 0x69697e;
-pub const LINE: u32 = 0xe6e6ef;
-pub const VIOLET: u32 = 0x6246db;
-pub const WHITE: u32 = 0xffffff;
-pub const RED: u32 = 0xb33340;
-pub const SOFT: u32 = 0xf8f8fc;
+use crate::worker::Theme;
+
+thread_local! {
+    static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn apply_theme(theme: Theme, appearance: WindowAppearance) {
+    DARK.set(match theme {
+        Theme::System => matches!(
+            appearance,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ),
+        Theme::Dark => true,
+        Theme::Light => false,
+    });
+}
+
+#[derive(Clone, Copy)]
+pub struct Swatch(u32, u32);
+
+pub fn paint(s: Swatch) -> Rgba {
+    rgb(if DARK.get() { s.1 } else { s.0 })
+}
+
+pub const INK: Swatch = Swatch(0x202034, 0xf2f1fc);
+pub const MUTED: Swatch = Swatch(0x656579, 0xb1b0c7);
+pub const LINE: Swatch = Swatch(0xe4e4ed, 0x3b3c4d);
+pub const VIOLET: Swatch = Swatch(0x6044d5, 0xb5a4ff);
+pub const SURFACE: Swatch = Swatch(0xffffff, 0x20212c);
+pub const RED: Swatch = Swatch(0xb33340, 0xff8c9b);
+pub const SOFT: Swatch = Swatch(0xf7f7fb, 0x181922);
+pub const ACCENT_BG: Swatch = Swatch(0xeeeaff, 0x373152);
+pub const GREEN: Swatch = Swatch(0x168057, 0x54d9a6);
+pub const AMBER: Swatch = Swatch(0x905100, 0xf5bb60);
+pub const TRACK: Swatch = Swatch(0xcacbd7, 0x545568);
+pub const KNOB: Swatch = Swatch(0xffffff, 0xffffff);
+pub const BRAND: Swatch = Swatch(0x6044d5, 0x7455dc);
+const CLAUDE: Swatch = Swatch(0xb84620, 0xff966f);
 
 #[derive(Clone, Copy)]
 pub enum Tone {
@@ -20,13 +51,13 @@ pub enum Tone {
 }
 
 impl Tone {
-    fn colors(self) -> (u32, u32) {
+    fn colors(self) -> (Swatch, Swatch) {
         match self {
-            Tone::Good => (0x17704a, 0xe3f6ec),
-            Tone::Bad => (0xa62b3a, 0xfde8ea),
-            Tone::Warn => (0x8a5300, 0xfff1d9),
-            Tone::Quiet => (0x55556a, 0xededf3),
-            Tone::Brand => (VIOLET, 0xeeeaff),
+            Tone::Good => (Swatch(0x17704a, 0x80e7b7), Swatch(0xe3f6ec, 0x163e32)),
+            Tone::Bad => (RED, Swatch(0xfde8ea, 0x4b2635)),
+            Tone::Warn => (AMBER, Swatch(0xfff1d9, 0x48351e)),
+            Tone::Quiet => (MUTED, Swatch(0xededf3, 0x30313f)),
+            Tone::Brand => (VIOLET, ACCENT_BG),
         }
     }
 }
@@ -39,14 +70,14 @@ pub fn stack() -> Div {
     div().flex().flex_col()
 }
 
-pub fn label(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
+pub fn label(text: impl Into<SharedString>, size: f32, color: Swatch) -> Div {
     div()
         .text_size(px(size))
-        .text_color(rgb(color))
+        .text_color(paint(color))
         .child(text.into())
 }
 
-pub fn bold(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
+pub fn bold(text: impl Into<SharedString>, size: f32, color: Swatch) -> Div {
     label(text, size, color).font_weight(FontWeight::SEMIBOLD)
 }
 
@@ -55,8 +86,8 @@ pub fn panel() -> Div {
         .flex_shrink_0()
         .rounded(px(15.))
         .border_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(WHITE))
+        .border_color(paint(LINE))
+        .bg(paint(SURFACE))
         .overflow_hidden()
 }
 
@@ -66,7 +97,7 @@ pub fn section() -> Div {
         .py(px(14.))
         .gap(px(10.))
         .border_t_1()
-        .border_color(rgb(LINE))
+        .border_color(paint(LINE))
 }
 
 pub fn chip(text: impl Into<SharedString>, tone: Tone) -> Div {
@@ -76,7 +107,7 @@ pub fn chip(text: impl Into<SharedString>, tone: Tone) -> Div {
         .px(px(8.))
         .py(px(3.))
         .rounded_full()
-        .bg(rgb(bg))
+        .bg(paint(bg))
         .child(bold(text, 11., fg))
 }
 
@@ -87,7 +118,7 @@ pub fn notice(text: impl Into<SharedString>, tone: Tone) -> Div {
         .px(px(14.))
         .py(px(10.))
         .rounded(px(10.))
-        .bg(rgb(bg))
+        .bg(paint(bg))
         .child(label(text, 13., fg))
 }
 
@@ -98,13 +129,19 @@ pub fn fact(name: &'static str, value: impl IntoElement) -> Div {
         .child(div().flex_1().min_w_0().child(value))
 }
 
-pub fn glyph(name: &str, color: u32) -> Svg {
+pub fn glyph(name: &str, color: Swatch) -> Svg {
     let path = match name {
         "Overview" => "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
         "Accounts" => {
             "M15 21v-2a6 5 0 0 0-12 0v2M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 5q6 3 0 6M18 15q4 1 3 6"
         }
         "Models" => "M12 2 2 7l10 5 10-5zM2 12l10 5 10-5M2 17l10 5 10-5",
+        "Live routing" => {
+            "M3 5h4v4H3zM17 3h4v4h-4zM17 17h4v4h-4zM7 7c7 0 3-2 10-2M7 7c7 0 3 12 10 12"
+        }
+        "Settings" => {
+            "M3 7h3m4 0h11M3 17h11m4 0h3M10 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0M18 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0"
+        }
         "Refresh" => "M20 10a8 8 0 1 0-1 6M20 4v6h-6",
         "copy" => "M9 9h12v12H9zM5 15H3V3h12v2",
         "Start proxy" => "M6 4v16l13-8z",
@@ -119,7 +156,7 @@ pub fn glyph(name: &str, color: u32) -> Svg {
         "up" => "M6 15l6-6 6 6",
         _ => "M3 12h4l3-8 4 16 3-8h4",
     };
-    svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes()).size(px(17.)).flex_shrink_0().text_color(rgb(color))
+    svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes()).size(px(17.)).flex_shrink_0().text_color(paint(color))
 }
 
 pub fn button(
@@ -141,13 +178,13 @@ pub fn button(
         .px(px(11.))
         .rounded(px(8.))
         .border_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(WHITE))
+        .border_color(paint(LINE))
+        .bg(paint(SURFACE))
         .when(!icon.is_empty(), |d| {
             d.child(glyph(
                 icon,
                 match icon {
-                    "Claude" => 0xd56639,
+                    "Claude" => CLAUDE,
                     "Codex" => VIOLET,
                     _ => INK,
                 },
@@ -158,8 +195,8 @@ pub fn button(
         .when(enabled, |d| {
             d.tab_index(0)
                 .cursor_pointer()
-                .hover(|d| d.bg(rgb(0xf1efff)))
-                .focus(|d| d.border_color(rgb(VIOLET)).bg(rgb(0xf1efff)))
+                .hover(|d| d.bg(paint(ACCENT_BG)))
+                .focus(|d| d.border_color(paint(VIOLET)).bg(paint(ACCENT_BG)))
                 .on_click(cx.listener(move |v, _, window, cx| action(v, window, cx)))
         })
 }
@@ -167,7 +204,7 @@ pub fn button(
 pub fn filled(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
-    color: u32,
+    color: Swatch,
     enabled: bool,
     action: impl Fn(&mut Relay, &mut Window, &mut Context<Relay>) + 'static,
     cx: &Context<Relay>,
@@ -180,15 +217,15 @@ pub fn filled(
         .px(px(14.))
         .rounded(px(8.))
         .border_2()
-        .border_color(rgb(color))
-        .bg(rgb(color))
-        .child(bold(title, 13., WHITE))
+        .border_color(paint(color))
+        .bg(paint(color))
+        .child(bold(title, 13., SURFACE))
         .when(!enabled, |d| d.opacity(0.45))
         .when(enabled, |d| {
             d.tab_index(0)
                 .cursor_pointer()
                 .hover(|d| d.opacity(0.9))
-                .focus(|d| d.border_color(rgb(INK)))
+                .focus(|d| d.border_color(paint(INK)))
                 .on_click(cx.listener(move |v, _, window, cx| action(v, window, cx)))
         })
 }
@@ -209,9 +246,9 @@ pub fn segment(
         .tab_index(0)
         .cursor_pointer()
         .border_1()
-        .border_color(rgb(if active { VIOLET } else { LINE }))
-        .bg(rgb(if active { 0xeeeaff } else { WHITE }))
-        .focus(|d| d.border_color(rgb(VIOLET)))
+        .border_color(paint(if active { VIOLET } else { LINE }))
+        .bg(paint(if active { ACCENT_BG } else { SURFACE }))
+        .focus(|d| d.border_color(paint(VIOLET)))
         .child(bold(title, 12., if active { VIOLET } else { INK }))
         .on_click(cx.listener(move |v, _, window, cx| action(v, window, cx)))
 }
@@ -222,12 +259,77 @@ pub fn meter(percent: f64) -> Div {
         .h(px(5.))
         .flex_shrink_0()
         .rounded_full()
-        .bg(rgb(LINE))
+        .bg(paint(LINE))
         .child(
             div()
                 .h_full()
                 .rounded_full()
-                .bg(rgb(if percent >= 100. { 0xc84b56 } else { VIOLET }))
+                .bg(paint(if percent >= 100. { RED } else { VIOLET }))
                 .w(relative((percent / 100.).clamp(0., 1.) as f32)),
         )
+}
+
+pub fn toggle_switch(
+    id: impl Into<ElementId>,
+    on: bool,
+    enabled: bool,
+    action: impl Fn(&mut Relay, &mut Window, &mut Context<Relay>) + 'static,
+    cx: &Context<Relay>,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .flex_shrink_0()
+        .w(px(40.))
+        .h(px(23.))
+        .px(px(3.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgba(0))
+        .bg(paint(if on { BRAND } else { TRACK }))
+        .when(on, |d| d.justify_end())
+        .child(div().size(px(15.)).bg(paint(KNOB)).rounded_full())
+        .when(!enabled, |d| d.opacity(0.55))
+        .when(enabled, |d| {
+            d.tab_index(0)
+                .cursor_pointer()
+                .focus(|d| d.border_color(paint(INK)))
+                .on_click(cx.listener(move |v, _, w, cx| action(v, w, cx)))
+        })
+}
+
+pub fn settings_link(id: impl Into<ElementId>, cx: &Context<Relay>) -> Stateful<Div> {
+    button(
+        id,
+        "Settings",
+        "Settings",
+        true,
+        |v, w, cx| v.navigate(crate::Page::Settings, w, cx),
+        cx,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GREEN, INK, RED, SURFACE, TRACK, Theme, WindowAppearance, apply_theme, paint};
+
+    #[test]
+    fn system_follows_appearance_and_overrides_keep_status_colors_distinct() {
+        apply_theme(Theme::System, WindowAppearance::Light);
+        let light = paint(SURFACE);
+        apply_theme(Theme::System, WindowAppearance::VibrantDark);
+        let dark = paint(SURFACE);
+        assert_ne!(light, dark);
+        for (theme, appearance, expected) in [
+            (Theme::Light, WindowAppearance::Dark, light),
+            (Theme::Dark, WindowAppearance::Light, dark),
+        ] {
+            apply_theme(theme, appearance);
+            assert_eq!(paint(SURFACE), expected);
+            assert!(paint(GREEN).g > paint(GREEN).r);
+            assert!(paint(RED).r > paint(RED).g);
+            assert_ne!(paint(GREEN), paint(TRACK));
+            assert_ne!(paint(RED), paint(TRACK));
+            assert_ne!(paint(INK), expected);
+        }
+    }
 }

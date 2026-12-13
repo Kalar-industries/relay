@@ -72,7 +72,6 @@ pub enum AuthFailure {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum QuotaFailure {
     Exhausted,
-    CoolingDown(Option<DateTime<Utc>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,10 +129,6 @@ impl Health {
         match self.quota {
             Check::Ok => "Within the weekly limit".into(),
             Check::Failed(QuotaFailure::Exhausted) => "Weekly limit reached".into(),
-            Check::Failed(QuotaFailure::CoolingDown(Some(until))) => {
-                format!("Paused by the proxy until {}", short_time(until))
-            }
-            Check::Failed(QuotaFailure::CoolingDown(None)) => "Paused by the proxy".into(),
             Check::Unknown(why) => why.to_string(),
         }
     }
@@ -145,7 +140,6 @@ impl Health {
         match (self.auth, self.quota) {
             (Check::Failed(_), _) => "Sign in again".into(),
             (_, Check::Failed(QuotaFailure::Exhausted)) => "Limit reached".into(),
-            (_, Check::Failed(QuotaFailure::CoolingDown(_))) => "Paused".into(),
             (_, Check::Ok) => "Ready".into(),
             (_, Check::Unknown(_)) => "Usage unknown".into(),
         }
@@ -162,7 +156,6 @@ pub fn short_time(moment: DateTime<Utc>) -> String {
 pub fn assess(
     file: &AuthFile,
     probe: Option<&Result<Window, ProbeError>>,
-    now: DateTime<Utc>,
 ) -> (Availability, Health) {
     if file.disabled || file.status == AuthStatus::Disabled {
         return (
@@ -217,12 +210,6 @@ pub fn assess(
         }
         None => {}
     }
-    let cooling = file.unavailable
-        && file.status != AuthStatus::Error
-        && file.next_retry.is_none_or(|at| at > now);
-    if cooling && !quota.failed() {
-        quota = Check::Failed(QuotaFailure::CoolingDown(file.next_retry));
-    }
     (Availability::Enabled, Health { auth, quota, usage })
 }
 
@@ -263,7 +250,7 @@ mod tests {
     fn disabled_is_availability_not_failure() {
         let mut disabled = file("claude");
         disabled.disabled = true;
-        let (availability, health) = assess(&disabled, Some(&Ok(window(10., false))), now());
+        let (availability, health) = assess(&disabled, Some(&Ok(window(10., false))));
         assert_eq!(availability, Availability::Disabled);
         assert!(!health.has_issue());
         assert_eq!(health.auth, Check::Unknown(Unknown::Disabled));
@@ -308,19 +295,19 @@ mod tests {
             ),
         ];
         for (probe, auth, quota) in cases {
-            let (_, health) = assess(&claude, Some(&probe), now());
+            let (_, health) = assess(&claude, Some(&probe));
             assert_eq!((health.auth, health.quota), (auth, quota), "{probe:?}");
         }
-        let (_, unsupported) = assess(&file("gemini"), None, now());
+        let (_, unsupported) = assess(&file("gemini"), None);
         assert_eq!(unsupported.quota, Check::Unknown(Unknown::Unsupported));
     }
 
     #[test]
-    fn auth_file_signals_report_errors_and_cooldowns() {
+    fn auth_file_aggregate_does_not_imply_account_cooldown() {
         let mut errored = file("codex");
         errored.status = AuthStatus::Error;
         errored.unavailable = true;
-        let (_, health) = assess(&errored, Some(&Ok(window(5., false))), now());
+        let (_, health) = assess(&errored, Some(&Ok(window(5., false))));
         assert_eq!(health.auth, Check::Failed(AuthFailure::ProxyError));
         assert_eq!(health.quota, Check::Ok);
         assert_eq!(health.headline(Availability::Enabled), "Sign in again");
@@ -328,18 +315,15 @@ mod tests {
         let mut cooling = file("codex");
         cooling.unavailable = true;
         cooling.next_retry = Some(now() + Duration::hours(1));
-        let (_, health) = assess(&cooling, None, now());
-        assert_eq!(
-            health.quota,
-            Check::Failed(QuotaFailure::CoolingDown(cooling.next_retry))
-        );
+        let (_, health) = assess(&cooling, None);
+        assert_eq!(health.quota, Check::Unknown(Unknown::NotChecked));
         cooling.next_retry = Some(now() - Duration::hours(1));
-        let (_, health) = assess(&cooling, None, now());
+        let (_, health) = assess(&cooling, None);
         assert_eq!(health.quota, Check::Unknown(Unknown::NotChecked));
 
         let mut refreshing = file("claude");
         refreshing.status = AuthStatus::Refreshing;
-        let (_, health) = assess(&refreshing, None, now());
+        let (_, health) = assess(&refreshing, None);
         assert_eq!(health.auth, Check::Unknown(Unknown::Refreshing));
     }
 }

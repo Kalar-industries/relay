@@ -1,7 +1,7 @@
 use gpui::{prelude::*, *};
 
 use crate::Relay;
-use crate::ui::{INK, LINE, MUTED, VIOLET, WHITE, label, row};
+use crate::ui::{INK, LINE, MUTED, SURFACE, VIOLET, label, paint, row};
 
 const SHOWN_TAIL: usize = 48;
 
@@ -129,7 +129,7 @@ impl TextField {
         self.buffer.clear();
     }
 
-    fn shown(&self, focused: bool) -> (SharedString, u32) {
+    fn shown(&self, focused: bool) -> (SharedString, crate::ui::Swatch) {
         let text = &self.buffer.text;
         if text.is_empty() {
             return (self.placeholder.clone(), MUTED);
@@ -157,8 +157,8 @@ impl TextField {
             .px(px(10.))
             .rounded(px(7.))
             .border_1()
-            .border_color(rgb(if focused { VIOLET } else { LINE }))
-            .bg(rgb(WHITE))
+            .border_color(paint(if focused { VIOLET } else { LINE }))
+            .bg(paint(SURFACE))
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
             .child(
@@ -171,7 +171,13 @@ impl TextField {
                     }),
             )
             .when(focused, |d| {
-                d.child(div().flex_shrink_0().w(px(1.5)).h(px(16.)).bg(rgb(VIOLET)))
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(1.5))
+                        .h(px(16.))
+                        .bg(paint(VIOLET)),
+                )
             })
             .on_key_down(cx.listener(move |v, event: &KeyDownEvent, window, cx| {
                 v.field_key(id, event, window, cx)

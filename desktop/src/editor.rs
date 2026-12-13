@@ -45,6 +45,19 @@ pub struct Confirm {
     request: Option<u64>,
 }
 
+impl Confirm {
+    fn needs_input(&self) -> bool {
+        !matches!(
+            self.command,
+            Some(
+                crate::Command::OpenUsage { .. }
+                    | crate::Command::Login(_)
+                    | crate::Command::ClearLocal { .. }
+            )
+        )
+    }
+}
+
 fn url_placeholder(kind: Kind) -> &'static str {
     match kind {
         Kind::Claude => "Blank uses https://api.anthropic.com",
@@ -240,8 +253,7 @@ impl Relay {
             },
             256,
         );
-        typed.focus.focus(window, cx);
-        self.confirm = Some(Confirm {
+        let confirm = Confirm {
             command: Some(command),
             title,
             detail,
@@ -253,7 +265,13 @@ impl Relay {
             revision: self.state.revision,
             error: None,
             request: None,
-        });
+        };
+        if confirm.needs_input() {
+            confirm.typed.focus.focus(window, cx)
+        } else {
+            self.focus.focus(window, cx)
+        }
+        self.confirm = Some(confirm);
         cx.notify();
     }
 
@@ -263,7 +281,9 @@ impl Relay {
         };
         if let Some(mut command) = confirm.command.clone() {
             if self.state.busy
-                || (!confirm.label_edit && confirm.typed.text().trim() != confirm.name)
+                || (confirm.needs_input()
+                    && !confirm.label_edit
+                    && confirm.typed.text().trim() != confirm.name)
             {
                 return;
             }
@@ -470,29 +490,48 @@ impl Relay {
         let Some(confirm) = self.confirm.as_ref() else {
             return div();
         };
-        let matches = confirm.label_edit || confirm.typed.text().trim() == confirm.name;
+        let matches = !confirm.needs_input()
+            || confirm.label_edit
+            || confirm.typed.text().trim() == confirm.name;
+        let title = match confirm.command {
+            Some(crate::Command::ClearLocal { .. }) => "Clear local cooldown",
+            Some(_) => "Confirm",
+            None => "Delete provider",
+        };
+        let detail = if confirm.command.is_some() {
+            confirm.detail.clone()
+        } else {
+            let keys = if confirm.keys == 1 {
+                "key".into()
+            } else {
+                format!("{} keys", confirm.keys)
+            };
+            format!(
+                "This removes the provider and its {keys}. Relay cannot restore deleted keys. Use the switch to pause it."
+            )
+        };
+        let prompt = if confirm.label_edit {
+            "Enter a new label.".into()
+        } else {
+            format!("Type {} to confirm.", confirm.name)
+        };
         panel()
             .child(
                 stack()
                     .p(px(18.))
                     .gap(px(8.))
-                    .child(bold(confirm.title.clone(),16.,INK))
-                    .child(label(
-                        if confirm.command.is_some() {confirm.detail.clone()} else {format!(
-                            "This removes the provider and its {} from Relay's settings. Relay cannot restore deleted keys. To pause it instead, use Disable.",
-                            if confirm.keys == 1 { "key".to_string() } else { format!("{} keys", confirm.keys) }
-                        )},
-                        13.,
-                        MUTED,
-                    )),
+                    .child(bold(confirm.title.clone(), 16., INK))
+                    .child(label(detail, 13., MUTED)),
             )
             .when(self.state.running && confirm.command.is_none(), |d| {
                 d.child(section().child(notice(STOP_TO_SAVE, Tone::Warn)))
             })
             .child(
                 section()
-                    .child(label(if confirm.label_edit {"Enter a new label.".into()} else {format!("Type {} to confirm.", confirm.name)}, 12., MUTED))
-                    .child(confirm.typed.render(FieldId::Confirm, window, cx))
+                    .when(confirm.needs_input(), |d| {
+                        d.child(label(prompt, 12., MUTED))
+                            .child(confirm.typed.render(FieldId::Confirm, window, cx))
+                    })
                     .child(
                         row()
                             .when_some(confirm.error.clone(), |d, error| {
@@ -509,9 +548,19 @@ impl Relay {
                             ))
                             .child(filled(
                                 "confirm-delete",
-                                if confirm.command.is_some() {"Confirm"} else {"Delete provider"},
-                                RED,
-                                matches && (if confirm.command.is_some() {!self.state.busy} else {self.can_edit()}) && confirm.request.is_none(),
+                                title,
+                                if confirm.needs_input() && !confirm.label_edit {
+                                    RED
+                                } else {
+                                    VIOLET
+                                },
+                                matches
+                                    && (if confirm.command.is_some() {
+                                        !self.state.busy
+                                    } else {
+                                        self.can_edit()
+                                    })
+                                    && confirm.request.is_none(),
                                 |v, _, cx| v.confirm_delete(cx),
                                 cx,
                             )),
