@@ -1434,6 +1434,52 @@ mod tests {
 
     #[test]
     #[ignore = "needs RELAY_LAUNCHER pointing at a built cpa-launcher"]
+    fn real_launcher_respects_a_legacy_claude_wildcard_until_explicit_enable() {
+        let root = temp_root("legacy-launcher");
+        let paths = temp_paths(&root, real_launcher());
+        files::prepare(&paths).unwrap();
+        let mut doc = config(&paths);
+        doc["api-keys"] = json!({"claude":[{
+            "base-url":"http://127.0.0.1:9",
+            "keys":[{"api-key":CLAUDE_A,"excluded-models":["*"]}],
+            "models":[{"name":"claude-x","alias":"legacy-local"}]
+        }]});
+        std::fs::write(paths.config(), doc.to_string()).unwrap();
+        let (commands, snapshots, handle) =
+            spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
+        let initial = settled(&snapshots, "initial");
+        let enable = Edit::EnableExcluded {
+            group: initial.providers[0].id.clone(),
+        };
+        commands.send(Command::Start).unwrap();
+        let blocked = settled(&snapshots, "start");
+        assert!(blocked.running && !blocked.error, "{blocked:?}");
+        assert!(blocked.entries()[0].matches(crate::Filter::Disabled, &blocked, Utc::now()));
+        let index = blocked.key_index(&blocked.providers[0].keys[0].id).unwrap();
+        assert!(blocked.activity.identity(&index).unwrap().models.is_empty());
+        assert_eq!(blocked.check_targets(None), (vec![], 1));
+        commands.send(edit(&blocked, 1, enable.clone())).unwrap();
+        assert_eq!(settled(&snapshots, "locked").message, STOP_TO_SAVE);
+        commands.send(Command::Stop).unwrap();
+        let stopped = settled(&snapshots, "stop");
+        assert_eq!(config(&paths), doc);
+        commands.send(edit(&stopped, 2, enable)).unwrap();
+        let enabled = settled(&snapshots, "enable");
+        assert!(enabled.providers[0].enabled());
+        commands.send(Command::Start).unwrap();
+        let restored = settled(&snapshots, "restart");
+        assert!(
+            restored.models.iter().any(|m| m == "legacy-local"),
+            "{restored:?}"
+        );
+        assert_eq!(restored.check_targets(None).0.len(), 1);
+        drop(commands);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs RELAY_LAUNCHER pointing at a built cpa-launcher"]
     fn real_launcher_lifecycle() {
         let root = temp_root("lifecycle");
         let paths = temp_paths(&root, real_launcher());
