@@ -1404,7 +1404,11 @@ mod tests {
             .send(edit(&first, 2, add_gateway("Gateway")))
             .unwrap();
         let locked = settled(&snapshots, "accounts locked");
-        assert!(locked.error && locked.message.contains("Another Relay"));
+        assert!(
+            locked.error && locked.message.contains("Another Relay"),
+            "Expected the account lock to block writes, got {}",
+            locked.message
+        );
         assert_eq!(std::fs::read(paths.config()).unwrap(), before);
         drop(held);
 
