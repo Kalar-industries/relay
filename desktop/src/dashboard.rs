@@ -1,19 +1,11 @@
 use crate::{
     Relay,
+    accounts::ResetState,
     ui::*,
-    worker::{Account, Availability, Command, Credit, Provider, forecast, short_time},
+    worker::{Account, Availability, Command, Provider, short_time},
 };
 use chrono::{DateTime, Utc};
 use gpui::{prelude::*, *};
-
-fn usable(credit: &Credit, now: DateTime<Utc>) -> bool {
-    credit.count > 0
-        && (credit.expires.is_empty()
-            || credit
-                .expires
-                .parse::<DateTime<Utc>>()
-                .is_ok_and(|t| t > now))
-}
 
 fn account_name(title: &'static str, name: String) -> Div {
     stack()
@@ -147,30 +139,13 @@ impl Relay {
             .map_or("Quota unknown".into(), |u| {
                 format!("{:.0}% left", 100. - u.used_percent)
             });
-        let resets = self
-            .state
-            .credits
-            .get(&a.index)
-            .filter(|c| {
-                c.known
-                    && c.identity == a.identity
-                    && self
-                        .state
-                        .bound(&a.index)
-                        .is_some_and(|i| i.identity == a.identity && !i.disabled)
-            })
-            .map(|c| {
-                c.credits
-                    .iter()
-                    .filter(|r| usable(r, now))
-                    .fold(0i64, |n, r| n.saturating_add(r.count))
-            });
         row().flex_shrink_0().child(bold(quota, 12., VIOLET)).child(
             label(
-                match resets {
-                    None => "Resets unknown".into(),
-                    Some(1) => "1 reset".into(),
-                    Some(n) => format!("{n} resets"),
+                match ResetState::new(&self.state, a, now) {
+                    ResetState::Unknown => "Resets unknown".into(),
+                    ResetState::NoneAvailable => "0 resets".into(),
+                    ResetState::Available { total: 1, .. } => "1 reset".into(),
+                    ResetState::Available { total, .. } => format!("{total} resets"),
                 },
                 12.,
                 MUTED,
@@ -178,13 +153,18 @@ impl Relay {
             .w(px(98.)),
         )
     }
-    pub fn oauth_controls(&self, a: &Account, cx: &Context<Self>) -> Div {
-        let enabled = self.state.running
+
+    pub fn account_ready(&self, a: &Account) -> bool {
+        self.state.running
             && !self.state.busy
             && self
                 .state
                 .bound(&a.index)
-                .is_some_and(|i| !a.identity.is_empty() && i.identity == a.identity);
+                .is_some_and(|i| !a.identity.is_empty() && i.identity == a.identity)
+    }
+
+    pub fn oauth_controls(&self, a: &Account, cx: &Context<Self>) -> Div {
+        let enabled = self.account_ready(a);
         let mut controls = row().flex_wrap().gap(px(6.));
         for (title, action, value) in [
             ("Edit label", "label", "".to_string()),
@@ -255,111 +235,10 @@ impl Relay {
             .child(controls)
             .when_some(a.checked_at, |d, at| {
                 d.child(label(format!("Checked {}", short_time(at)), 12., MUTED))
-                    .when_some(a.health.usage.as_ref(), |d, u| {
-                        d.child(label(
-                            if u.resets_at > Utc::now() {
-                                format!(
-                                    "{:.1}% left · {}",
-                                    100. - u.used_percent,
-                                    forecast(u.used_percent, u.resets_at, at)
-                                )
-                            } else {
-                                "Reset reached. Check quota again.".into()
-                            },
-                            12.,
-                            MUTED,
-                        ))
-                    })
             })
             .when_some(self.state.checks.get(&a.index), |d, n| {
                 d.child(label(n.clone(), 12., MUTED))
-            })
-            .child(label(
-                match a.additional.five_hour {
-                    Some(w) if w.resets_at <= chrono::Utc::now() => {
-                        "5-hour reset reached; check quota again".into()
-                    }
-                    Some(w) => format!(
-                        "5-hour: {:.1}% remaining · reset {}",
-                        100. - w.used_percent,
-                        short_time(w.resets_at)
-                    ),
-                    None => "5-hour quota unknown; select Check quota / health".into(),
-                },
-                12.,
-                MUTED,
-            ));
-        if let Some(credits) = self
-            .state
-            .credits
-            .get(&a.index)
-            .filter(|c| c.known && enabled && c.identity == a.identity)
-        {
-            content = content.child(label(
-                format!(
-                    "Usable reset credits: {}",
-                    credits
-                        .credits
-                        .iter()
-                        .filter(|c| usable(c, Utc::now()))
-                        .fold(0_i64, |sum, c| sum.saturating_add(c.count))
-                ),
-                13.,
-                INK,
-            ));
-            for (i, credit) in credits
-                .credits
-                .iter()
-                .filter(|c| usable(c, Utc::now()))
-                .enumerate()
-            {
-                let account = a.clone();
-                let credit = credit.clone();
-                let detail = format!(
-                    "Use one {} from grant {} for {} ({})? {} available. Expiry: {}. This changes the provider quota and cannot be undone.",
-                    credit.label,
-                    credit.id,
-                    a.label,
-                    a.name,
-                    credit.count,
-                    if credit.expires.is_empty() {
-                        "not reported"
-                    } else {
-                        &credit.expires
-                    }
-                );
-                content = content.child(button(
-                    ("redeem", i),
-                    format!("Redeem {}", credit.label),
-                    "",
-                    enabled
-                        && a.availability == Availability::Enabled
-                        && credits.redeemable
-                        && credit.count > 0,
-                    move |v, w, cx| {
-                        v.open_action(
-                            format!("Confirm reset for {}", account.label),
-                            detail.clone(),
-                            account.name.clone(),
-                            Command::Redeem {
-                                index: account.index.clone(),
-                                identity: account.identity.clone(),
-                                credit: credit.clone(),
-                            },
-                            w,
-                            cx,
-                        )
-                    },
-                    cx,
-                ));
-            }
-        } else {
-            content = content.child(label(
-                "Provider reset credits unknown. Billing balances are not reset credits.",
-                12.,
-                MUTED,
-            ));
-        }
+            });
         if a.provider == "claude" {
             let account = a.clone();
             let detail = "Open claude.ai/settings/usage. Verify the account in the browser before using a reset. Relay sends no credentials to the browser.";

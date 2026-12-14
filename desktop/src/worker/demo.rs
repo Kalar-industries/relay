@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::activity::{Activity, Client, Cooldown, Identity, Sample, Scope};
 use super::api::{AuthFile, AuthStatus};
 use super::health::ProbeError;
-use super::priority::{self, Plan, Provider, Window};
+use super::priority::{self, NamedWindow, Plan, Provider, Window};
 use super::providers::{Catalog, ModelAccess};
 use super::{Account, Channels, Command, Edit, Edited, PORT, STALE, STOP_TO_SAVE, Snapshot, edit};
 
@@ -226,16 +226,26 @@ impl Demo {
                     exhausted: false,
                 });
                 if a.name == "claude-work.json" {
-                    a.additional.opus = Some(Window {
-                        used_percent: 63.,
-                        resets_at: self.started + Duration::days(4),
-                        exhausted: false,
-                    });
-                    a.additional.fable = Some(Window {
-                        used_percent: 12.,
-                        resets_at: self.started + Duration::days(5) + Duration::minutes(241),
-                        exhausted: false,
-                    });
+                    a.additional.scoped = vec![
+                        NamedWindow {
+                            name: "Opus".into(),
+                            window: Window {
+                                used_percent: 63.,
+                                resets_at: self.started + Duration::days(4),
+                                exhausted: false,
+                            },
+                        },
+                        NamedWindow {
+                            name: "Fable".into(),
+                            window: Window {
+                                used_percent: 12.,
+                                resets_at: self.started
+                                    + Duration::days(5)
+                                    + Duration::minutes(241),
+                                exhausted: false,
+                            },
+                        },
+                    ];
                 }
             }
             let catalog = if a.provider == "claude" {

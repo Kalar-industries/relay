@@ -258,22 +258,6 @@ pub fn segment(
         .on_click(cx.listener(move |v, _, window, cx| action(v, window, cx)))
 }
 
-pub fn meter(percent: f64) -> Div {
-    div()
-        .w(px(70.))
-        .h(px(5.))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(paint(LINE))
-        .child(
-            div()
-                .h_full()
-                .rounded_full()
-                .bg(paint(if percent >= 100. { RED } else { VIOLET }))
-                .w(relative((percent / 100.).clamp(0., 1.) as f32)),
-        )
-}
-
 pub fn toggle_switch(
     id: impl Into<ElementId>,
     on: bool,

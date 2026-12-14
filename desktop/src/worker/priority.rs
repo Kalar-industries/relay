@@ -14,12 +14,31 @@ pub struct Window {
     pub exhausted: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedWindow {
+    pub name: String,
+    pub window: Window,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AdditionalWindows {
     pub five_hour: Option<Window>,
-    pub opus: Option<Window>,
-    pub fable: Option<Window>,
+    pub scoped: Vec<NamedWindow>,
 }
+
+const CLAUDE_SCOPED: [(&str, &str); 6] = [
+    ("seven_day_opus", "Opus"),
+    ("seven_day_sonnet", "Sonnet"),
+    ("seven_day_fable", "Fable"),
+    ("seven_day_oauth_apps", "OAuth apps"),
+    ("seven_day_cowork", "Cowork"),
+    ("seven_day_omelette", "Omelette"),
+];
+
+const CODEX_WINDOWS: [[&str; 3]; 2] = [
+    ["primary_window", "primaryWindow", "primary"],
+    ["secondary_window", "secondaryWindow", "secondary"],
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
@@ -68,13 +87,12 @@ impl Provider {
     pub fn additional_windows(self, data: &Value, now: DateTime<Utc>) -> AdditionalWindows {
         match self {
             Self::Claude => AdditionalWindows {
-                five_hour: claude_window(data, "five_hour", "session", None, now),
-                opus: claude_window(data, "seven_day_opus", "weekly_scoped", Some("Opus"), now),
-                fable: claude_window(data, "seven_day_fable", "weekly_scoped", Some("Fable"), now),
+                five_hour: claude_window(data, "five_hour", "session", now),
+                scoped: claude_scoped(data, now),
             },
             Self::Codex => AdditionalWindows {
                 five_hour: codex_five_hour(data, now).ok(),
-                ..Default::default()
+                scoped: codex_scoped(data, now),
             },
         }
     }
@@ -93,10 +111,7 @@ fn codex_five_hour(data: &Value, now: DateTime<Utc>) -> Result<Window, &'static 
         &["rate_limit", "rate_limits", "rateLimit", "rateLimits"],
     )
     .ok_or("no limits")?;
-    for keys in [
-        ["primary_window", "primaryWindow", "primary"],
-        ["secondary_window", "secondaryWindow", "secondary"],
-    ] {
+    for keys in CODEX_WINDOWS {
         if let Some((length, w)) = first(limits, &keys).and_then(|w| codex_window(w, now))
             && (length - 18000.).abs() < 1.
         {
@@ -104,6 +119,52 @@ fn codex_five_hour(data: &Value, now: DateTime<Utc>) -> Result<Window, &'static 
         }
     }
     Err("no 5-hour window")
+}
+
+fn codex_scoped(data: &Value, now: DateTime<Utc>) -> Vec<NamedWindow> {
+    let named = data["additional_rate_limits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|limit| {
+            let name = first(limit, &["limit_name", "name", "metered_feature"])?.as_str()?;
+            Some((name, first(limit, &["rate_limit", "rate_limits"])?))
+        });
+    let review = first(data, &["code_review_rate_limit"]).map(|limits| ("Code review", limits));
+    named
+        .chain(review)
+        .filter(|(name, _)| !name.trim().is_empty())
+        .flat_map(|(name, limits)| {
+            let windows: Vec<_> = CODEX_WINDOWS
+                .iter()
+                .filter_map(|keys| codex_window(first(limits, keys)?, now))
+                .filter_map(|(length, w)| {
+                    let seconds = length.round() as i64;
+                    let window = valid_window(w.used_percent, w.resets_at, now, seconds).ok()?;
+                    Some((seconds, window))
+                })
+                .collect();
+            let single = windows.len() == 1;
+            windows
+                .into_iter()
+                .map(move |(seconds, window)| NamedWindow {
+                    name: if single {
+                        name.to_owned()
+                    } else {
+                        format!("{name} ({})", span(seconds))
+                    },
+                    window,
+                })
+        })
+        .collect()
+}
+
+fn span(seconds: i64) -> String {
+    match seconds {
+        WEEK_SECONDS => "weekly".into(),
+        s if s % 3600 == 0 => format!("{}h", s / 3600),
+        s => format!("{}m", s / 60),
+    }
 }
 
 fn number(value: Option<&Value>) -> Option<f64> {
@@ -128,47 +189,79 @@ fn parse_iso(value: &Value) -> Result<DateTime<Utc>, &'static str> {
         .ok_or("bad weekly reset")
 }
 
-fn claude_window(
-    data: &Value,
-    field: &str,
-    kind: &str,
-    model: Option<&str>,
+fn claude_parse(
+    entry: &Value,
+    percent: Option<f64>,
+    seconds: i64,
     now: DateTime<Utc>,
 ) -> Option<Window> {
-    let duration = if kind == "session" {
+    let reset = parse_iso(entry.get("resets_at")?).ok()?;
+    let mut window = valid_window(percent?, reset, now, seconds).ok()?;
+    window.exhausted |= !entry["locked_reason"].is_null();
+    Some(window)
+}
+
+fn limit_percent(entry: &Value) -> Option<f64> {
+    number(first(entry, &["percent_precise", "percent"]))
+}
+
+fn claude_window(data: &Value, field: &str, kind: &str, now: DateTime<Utc>) -> Option<Window> {
+    let seconds = if kind == "session" {
         18000
     } else {
         WEEK_SECONDS
     };
-    let parse = |entry: &Value, percent: Option<f64>| {
-        let reset = parse_iso(entry.get("resets_at")?).ok()?;
-        let mut window = valid_window(percent?, reset, now, duration).ok()?;
-        window.exhausted |= !entry["locked_reason"].is_null();
-        Some(window)
-    };
     let direct = &data[field];
-    parse(direct, direct["utilization"].as_f64()).or_else(|| {
+    claude_parse(direct, direct["utilization"].as_f64(), seconds, now).or_else(|| {
         data["limits"].as_array()?.iter().find_map(|entry| {
             let scope = &entry["scope"];
-            if entry["kind"] != kind || !scope["surface"].is_null() {
+            if entry["kind"] != kind || !scope["surface"].is_null() || !scope["model"].is_null() {
                 return None;
             }
-            match model {
-                Some(name)
-                    if entry["group"] == "weekly"
-                        && scope["model"]["display_name"]
-                            .as_str()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(name)) => {}
-                None if scope["model"].is_null() => {}
-                _ => return None,
-            }
-            parse(entry, number(first(entry, &["percent_precise", "percent"])))
+            claude_parse(entry, limit_percent(entry), seconds, now)
         })
     })
 }
 
+fn claude_scoped(data: &Value, now: DateTime<Utc>) -> Vec<NamedWindow> {
+    let mut scoped: Vec<NamedWindow> = data["limits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry["kind"] == "weekly_scoped"
+                && entry["group"] == "weekly"
+                && entry["scope"]["surface"].is_null()
+        })
+        .filter_map(|entry| {
+            let name = entry["scope"]["model"]["display_name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())?;
+            Some(NamedWindow {
+                name: name.to_owned(),
+                window: claude_parse(entry, limit_percent(entry), WEEK_SECONDS, now)?,
+            })
+        })
+        .collect();
+    for (field, name) in CLAUDE_SCOPED {
+        if scoped.iter().any(|w| w.name.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        let direct = &data[field];
+        if let Some(window) =
+            claude_parse(direct, direct["utilization"].as_f64(), WEEK_SECONDS, now)
+        {
+            scoped.push(NamedWindow {
+                name: name.into(),
+                window,
+            });
+        }
+    }
+    scoped
+}
+
 pub fn claude_weekly(data: &Value, now: DateTime<Utc>) -> Result<Window, &'static str> {
-    claude_window(data, "seven_day", "weekly_all", None, now).ok_or("no weekly window")
+    claude_window(data, "seven_day", "weekly_all", now).ok_or("no weekly window")
 }
 
 fn codex_window(window: &Value, now: DateTime<Utc>) -> Option<(f64, Window)> {
@@ -211,12 +304,8 @@ pub fn codex_weekly(data: &Value, now: DateTime<Utc>) -> Result<Window, &'static
     )
     .filter(|l| l.is_object())
     .ok_or("no weekly window")?;
-    let windows = [
-        ["primary_window", "primaryWindow", "primary"],
-        ["secondary_window", "secondaryWindow", "secondary"],
-    ];
     let mut weekly: Option<(f64, Window)> = None;
-    for keys in windows {
+    for keys in CODEX_WINDOWS {
         let Some(found) = first(limits, &keys)
             .filter(|w| w.is_object())
             .and_then(|w| codex_window(w, now))
@@ -426,6 +515,14 @@ mod tests {
         assert!(claude_weekly(&json!({}), now()).is_err());
     }
 
+    fn names(extra: &AdditionalWindows) -> Vec<(&str, f64)> {
+        extra
+            .scoped
+            .iter()
+            .map(|w| (w.name.as_str(), w.window.used_percent))
+            .collect()
+    }
+
     #[test]
     fn scoped_windows_are_independent_and_use_provider_resets_even_when_inactive() {
         let reset = now() + Duration::minutes(83) + Duration::milliseconds(540);
@@ -433,14 +530,20 @@ mod tests {
             {"kind":"session","percent":28,"percent_precise":27.8,"resets_at":reset.to_rfc3339()},
             {"kind":"weekly_all","percent":45,"resets_at":reset.to_rfc3339()},
             {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"id":null,"display_name":"Fable"},"surface":null},"is_active":false,"percent":51,"percent_precise":51.2,"resets_at":reset.to_rfc3339()},
-            {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"display_name":"Opus extra"}},"percent":1,"resets_at":reset.to_rfc3339()},
-            {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"display_name":"Opus"},"surface":"web"},"percent":2,"resets_at":reset.to_rfc3339()}
-        ]});
+            {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"display_name":"Opus extra"}},"percent":1,"resets_at":reset.to_rfc3339(),"locked_reason":"limit"},
+            {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"display_name":"Opus"},"surface":"web"},"percent":2,"resets_at":reset.to_rfc3339()},
+            {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"display_name":"Haiku"}},"percent":3,"resets_at":null},
+            {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"display_name":""}},"percent":4,"resets_at":reset.to_rfc3339()}
+        ],"seven_day_sonnet":{"utilization":7.5,"resets_at":reset.to_rfc3339()},
+          "seven_day_fable":{"utilization":99,"resets_at":reset.to_rfc3339()}});
         let provider = Provider::Claude;
         let extra = provider.additional_windows(&body, now());
-        assert_eq!(extra.opus, None);
-        assert_eq!(extra.fable.unwrap().used_percent, 51.2);
-        assert_eq!(extra.fable.unwrap().resets_at, reset);
+        assert_eq!(
+            names(&extra),
+            [("Fable", 51.2), ("Opus extra", 1.), ("Sonnet", 7.5)]
+        );
+        assert_eq!(extra.scoped[0].window.resets_at, reset);
+        assert!(extra.scoped[1].window.exhausted && !extra.scoped[0].window.exhausted);
         assert_eq!(extra.five_hour.unwrap().used_percent, 27.8);
         assert_eq!(provider.weekly(&body, now()).unwrap().used_percent, 45.);
         assert_eq!(
@@ -450,10 +553,15 @@ mod tests {
         body["seven_day_opus"] = json!({"utilization":90.5,"resets_at":reset.to_rfc3339()});
         body["limits"] = Value::Null;
         let extra = provider.additional_windows(&body, now());
-        assert_eq!(extra.opus.unwrap().used_percent, 90.5);
-        assert!(extra.five_hour.is_none() && extra.fable.is_none());
+        assert_eq!(
+            names(&extra),
+            [("Opus", 90.5), ("Sonnet", 7.5), ("Fable", 99.)]
+        );
+        assert!(extra.five_hour.is_none());
         assert!(provider.weekly(&body, now()).is_err());
-        body["seven_day_opus"] = json!({"utilization":90.5,"resets_at":null});
+        for field in ["seven_day_opus", "seven_day_sonnet", "seven_day_fable"] {
+            body[field] = json!({"utilization":90.5,"resets_at":null});
+        }
         assert_eq!(
             provider.additional_windows(&body, now()),
             AdditionalWindows::default()
@@ -462,6 +570,42 @@ mod tests {
             Provider::Codex.additional_windows(&body, now()),
             AdditionalWindows::default()
         );
+    }
+
+    #[test]
+    fn codex_additional_limits_label_each_window() {
+        let at = |hours: i64| (now() + Duration::hours(hours)).timestamp();
+        let data = json!({
+            "additional_rate_limits": [
+                {"limit_name": "GPT-6 Spark", "rate_limit": {
+                    "primary_window": {"used_percent": 12, "limit_window_seconds": 18000, "reset_at": at(2)},
+                    "secondary_window": {"used_percent": 40, "limit_window_seconds": 604800, "reset_at": at(50)}
+                }},
+                {"metered_feature": "codex_other", "rate_limit": {
+                    "primary_window": {"used_percent": 100, "limit_window_seconds": 604800, "reset_after_seconds": 3600}
+                }},
+                {"name": "Stale", "rate_limit": {
+                    "primary_window": {"used_percent": 5, "limit_window_seconds": 18000, "reset_at": at(-1)}
+                }},
+                {"rate_limit": {"primary_window": {"used_percent": 5, "limit_window_seconds": 18000, "reset_at": at(1)}}}
+            ],
+            "code_review_rate_limit": {
+                "primary_window": {"used_percent": 3, "limit_window_seconds": 604800, "reset_at": at(30)}
+            }
+        });
+        let extra = Provider::Codex.additional_windows(&data, now());
+        assert_eq!(
+            names(&extra),
+            [
+                ("GPT-6 Spark (5h)", 12.),
+                ("GPT-6 Spark (weekly)", 40.),
+                ("codex_other", 100.),
+                ("Code review", 3.)
+            ]
+        );
+        assert!(extra.scoped[2].window.exhausted);
+        assert_eq!(extra.scoped[0].window.resets_at.timestamp(), at(2));
+        assert_eq!(extra.five_hour, None);
     }
 
     #[test]

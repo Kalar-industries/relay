@@ -305,34 +305,6 @@ impl Snapshot {
     }
 }
 
-pub fn forecast(used: f64, reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let left = (reset - now).num_seconds() as f64;
-    if left <= 0. {
-        return "Reset reached; check quota again".into();
-    }
-    if !used.is_finite() || !(0. ..=100.).contains(&used) || left > 604800. {
-        return "Pace unknown · insufficient window data".into();
-    }
-    if used >= 100. {
-        return "Weekly quota exhausted".into();
-    }
-    let elapsed = (604800. - left) / 86400.;
-    if elapsed < 1. / 24. || used == 0. {
-        return "Pace unknown · insufficient data".into();
-    }
-    let pace = used / elapsed;
-    let days = (100. - used) / pace;
-    let outcome = if days * 86400. < left {
-        format!(
-            "runs out {} before reset",
-            super::short_time(now + chrono::Duration::seconds((days * 86400.) as i64))
-        )
-    } else {
-        "lasts through reset".into()
-    };
-    format!("{pace:.1}% of quota/day · {outcome}")
-}
-
 fn release_message(installed: &str, latest: &str) -> String {
     fn parts(v: &str) -> Option<[u64; 3]> {
         let mut parts = v.strip_prefix('v')?.split('.');
@@ -547,7 +519,7 @@ impl Worker {
                             }) {
                                 next.identity = old.identity.clone();
                                 next.health = old.health.clone();
-                                next.additional = old.additional;
+                                next.additional = old.additional.clone();
                                 next.checked_at = old.checked_at;
                             }
                             next
@@ -773,14 +745,5 @@ mod tests {
         assert!(release_message("v8.1.9", "v8.1.10").contains("available"));
         assert!(release_message("v8.1.23", "v8.1.23").contains("up to date"));
         assert!(release_message("unknown", "v8.1.23").contains("cannot compare"));
-    }
-    #[test]
-    fn forecasts_handle_boundaries_and_exhaustion() {
-        let now = Utc::now();
-        assert!(forecast(100., now + Duration::days(1), now).contains("exhausted"));
-        assert!(forecast(20., now, now).contains("Reset reached"));
-        assert!(forecast(1., now + Duration::days(7), now).contains("insufficient"));
-        assert!(forecast(80., now + Duration::days(6), now).contains("before reset"));
-        assert!(forecast(10., now + Duration::days(1), now).contains("through reset"));
     }
 }

@@ -118,21 +118,6 @@ impl Health {
         }
     }
 
-    pub fn quota_text(&self) -> String {
-        if self
-            .usage
-            .as_ref()
-            .is_some_and(|u| u.resets_at <= Utc::now())
-        {
-            return "Reset reached; check quota again".into();
-        }
-        match self.quota {
-            Check::Ok => "Within the weekly limit".into(),
-            Check::Failed(QuotaFailure::Exhausted) => "Weekly limit reached".into(),
-            Check::Unknown(why) => why.to_string(),
-        }
-    }
-
     pub fn headline(&self, availability: Availability) -> String {
         if availability == Availability::Disabled {
             return "Disabled".into();

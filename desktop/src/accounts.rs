@@ -2,7 +2,7 @@ use gpui::{prelude::*, *};
 
 use crate::ui::*;
 use crate::worker::{
-    Account, Availability, Check, Command, Cooldown, DisabledReason, Edit, Endpoint, Kind,
+    Account, Availability, Check, Command, Cooldown, Credit, DisabledReason, Edit, Endpoint, Kind,
     ModelAccess, Provider, ProviderGroup, short_time,
 };
 use crate::{Filter, Relay, Snapshot};
@@ -80,38 +80,16 @@ impl Entry<'_> {
         }
     }
 
-    fn quotas(&self, now: DateTime<Utc>) -> Vec<String> {
-        let Self::OAuth(a) = self else {
-            return vec!["No provider quota".into()];
-        };
-        if self.disabled() || self.provider().is_none() {
-            return vec!["Quota unavailable".into()];
-        }
-        let week = a
-            .health
-            .usage
-            .as_ref()
-            .map(|u| (u.used_percent, u.resets_at));
-        let extra = a.additional;
-        let mut items = vec![
-            quota_text("Weekly", week, now),
-            quota_text(
-                "5h",
-                extra.five_hour.map(|w| (w.used_percent, w.resets_at)),
-                now,
-            ),
-        ];
-        for (name, window) in [("Opus", extra.opus), ("Fable", extra.fable)] {
-            if let Some(w) = window {
-                items.push(quota_text(name, Some((w.used_percent, w.resets_at)), now));
-            }
-        }
-        items
-    }
-
-    fn weekly_bar(&self, now: DateTime<Utc>) -> Option<WeeklyBar> {
+    fn weekly_bar(&self, now: DateTime<Utc>) -> Option<QuotaBarState> {
         match self {
-            Self::OAuth(a) => Some(WeeklyBar::new(a, now)),
+            Self::OAuth(a) => Some(QuotaBarState::new(
+                a,
+                a.health
+                    .usage
+                    .as_ref()
+                    .map(|u| (u.used_percent, u.resets_at)),
+                now,
+            )),
             Self::Api(_) => None,
         }
     }
@@ -176,69 +154,196 @@ impl Entry<'_> {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum WeeklyBar {
-    Used(f64),
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum QuotaBarState {
+    Active {
+        used_percent: f64,
+        resets_at: DateTime<Utc>,
+    },
     Disabled,
     Unknown,
 }
 
-impl WeeklyBar {
-    fn new(a: &Account, now: DateTime<Utc>) -> Self {
+impl QuotaBarState {
+    fn new(a: &Account, window: Option<(f64, DateTime<Utc>)>, now: DateTime<Utc>) -> Self {
         if a.availability == Availability::Disabled {
             return Self::Disabled;
         }
-        a.health
-            .usage
-            .as_ref()
-            .filter(|u| {
-                Provider::parse(&a.provider).is_some()
-                    && u.resets_at > now
-                    && u.used_percent.is_finite()
+        window
+            .filter(|(used, reset)| {
+                Provider::parse(&a.provider).is_some() && *reset > now && used.is_finite()
             })
-            .map_or(Self::Unknown, |u| {
-                Self::Used(u.used_percent.clamp(0., 100.))
+            .map_or(Self::Unknown, |(used, resets_at)| Self::Active {
+                used_percent: used.clamp(0., 100.),
+                resets_at,
             })
     }
 
-    fn swatch(&self) -> Swatch {
+    fn used(&self) -> Option<f64> {
         match self {
-            Self::Used(used) if *used >= 100. => RED,
-            Self::Used(used) if *used >= 80. => AMBER,
+            Self::Active { used_percent, .. } => Some(*used_percent),
+            _ => None,
+        }
+    }
+
+    fn swatch(&self) -> Swatch {
+        match self.used() {
+            Some(used) if used >= 100. => RED,
+            Some(used) if used >= 80. => AMBER,
             _ => VIOLET,
         }
     }
 
     fn summary(&self) -> String {
         match self {
-            Self::Used(used) => format!("{}% used", percent(*used)),
+            Self::Active { used_percent, .. } => format!("{}% used", percent(*used_percent)),
             Self::Disabled => "Disabled".into(),
             Self::Unknown => "—".into(),
         }
     }
 
-    fn view(&self) -> Div {
-        let fill = match self {
-            Self::Used(used) => (used / 100.) as f32,
-            _ => 0.,
-        };
-        row()
-            .child(strip_label("Week"))
+    fn detail(&self, now: DateTime<Utc>) -> String {
+        match self {
+            Self::Active {
+                used_percent,
+                resets_at,
+            } => format!(
+                "{}% used · {}",
+                percent(*used_percent),
+                countdown(*resets_at, now)
+            ),
+            Self::Disabled => "Disabled".into(),
+            Self::Unknown => "Unknown".into(),
+        }
+    }
+
+    fn track(&self) -> Div {
+        div()
+            .flex_1()
+            .h(px(6.))
+            .rounded_full()
+            .bg(paint(TRACK))
             .child(
                 div()
-                    .flex_1()
-                    .h(px(6.))
+                    .h_full()
                     .rounded_full()
-                    .bg(paint(TRACK))
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded_full()
-                            .bg(paint(self.swatch()))
-                            .w(relative(fill)),
-                    ),
+                    .bg(paint(self.swatch()))
+                    .w(relative(self.used().unwrap_or(0.) as f32 / 100.)),
             )
-            .child(strip_value(self.summary()))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct UsageBarRow {
+    name: String,
+    state: QuotaBarState,
+}
+
+impl UsageBarRow {
+    fn all(a: &Account, now: DateTime<Utc>) -> Vec<Self> {
+        let bar = |name: &str, window| Self {
+            name: name.into(),
+            state: QuotaBarState::new(a, window, now),
+        };
+        let weekly = a
+            .health
+            .usage
+            .as_ref()
+            .map(|u| (u.used_percent, u.resets_at));
+        let five_hour = a
+            .additional
+            .five_hour
+            .map(|w| (w.used_percent, w.resets_at));
+        [bar("Weekly", weekly), bar("5h", five_hour)]
+            .into_iter()
+            .chain(
+                a.additional
+                    .scoped
+                    .iter()
+                    .map(|s| bar(&s.name, Some((s.window.used_percent, s.window.resets_at)))),
+            )
+            .collect()
+    }
+
+    fn view(&self, now: DateTime<Utc>) -> Div {
+        row()
+            .child(
+                label(self.name.clone(), 12., MUTED)
+                    .w(px(72.))
+                    .flex_shrink_0()
+                    .truncate(),
+            )
+            .child(self.state.track())
+            .child(
+                row()
+                    .min_w(px(150.))
+                    .flex_shrink_0()
+                    .justify_end()
+                    .child(label(self.state.detail(now), 12., MUTED).whitespace_nowrap()),
+            )
+    }
+}
+
+fn usage_section(a: &Account, now: DateTime<Utc>) -> Div {
+    let reason = match (a.availability, a.health.quota) {
+        (Availability::Enabled, Check::Unknown(why)) => Some(why.to_string()),
+        _ => None,
+    };
+    stack()
+        .gap(px(6.))
+        .children(UsageBarRow::all(a, now).iter().map(|bar| bar.view(now)))
+        .when_some(reason, |d, why| d.child(label(why, 12., MUTED)))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ResetState<'a> {
+    Available {
+        total: i64,
+        items: Vec<&'a Credit>,
+        redeemable: bool,
+    },
+    NoneAvailable,
+    Unknown,
+}
+
+impl<'a> ResetState<'a> {
+    pub fn new(state: &'a Snapshot, a: &Account, now: DateTime<Utc>) -> Self {
+        let Some(credits) = state.credits.get(&a.index).filter(|c| {
+            c.known
+                && c.identity == a.identity
+                && state
+                    .bound(&a.index)
+                    .is_some_and(|i| i.identity == a.identity && !i.disabled)
+        }) else {
+            return Self::Unknown;
+        };
+        let items: Vec<_> = credits.credits.iter().filter(|c| usable(c, now)).collect();
+        if items.is_empty() {
+            return Self::NoneAvailable;
+        }
+        Self::Available {
+            total: items.iter().fold(0_i64, |n, c| n.saturating_add(c.count)),
+            items,
+            redeemable: credits.redeemable,
+        }
+    }
+}
+
+fn usable(credit: &Credit, now: DateTime<Utc>) -> bool {
+    credit.count > 0
+        && (credit.expires.is_empty()
+            || credit
+                .expires
+                .parse::<DateTime<Utc>>()
+                .is_ok_and(|t| t > now))
+}
+
+fn credit_meta(credit: &Credit) -> String {
+    let left = format!("{} left", credit.count);
+    match DateTime::parse_from_rfc3339(&credit.expires) {
+        Ok(at) => format!("{left} · Expires {}", short_time(at.with_timezone(&Utc))),
+        Err(_) if credit.expires.is_empty() => left,
+        Err(_) => format!("{left} · Expires {}", credit.expires),
     }
 }
 
@@ -264,13 +369,9 @@ fn percent(value: f64) -> String {
     }
 }
 
-fn quota_text(name: &str, window: Option<(f64, DateTime<Utc>)>, now: DateTime<Utc>) -> String {
-    let Some((used, reset)) = window.filter(|(_, reset)| *reset > now) else {
-        return format!("{name} unknown");
-    };
+fn countdown(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let minutes = (reset - now).num_minutes();
-    let remaining = percent(100. - used);
-    let countdown = if minutes == 0 {
+    if minutes == 0 {
         "<1m".to_owned()
     } else if minutes < 1440 {
         format!("{}h:{:02}m", minutes / 60, minutes % 60)
@@ -281,8 +382,7 @@ fn quota_text(name: &str, window: Option<(f64, DateTime<Utc>)>, now: DateTime<Ut
             minutes / 60 % 24,
             minutes % 60
         )
-    };
-    format!("{name} {remaining}% left · {countdown}")
+    }
 }
 
 pub fn provider_title(name: &str) -> String {
@@ -601,12 +701,14 @@ impl Relay {
             .gap(px(7.))
             .child(row().child(details).child(switch))
             .child(self.request_strip(&indices))
-            .when_some(entry.weekly_bar(now), |d, bar| d.child(bar.view()))
-            .child(row().flex_wrap().gap(px(16.)).children(
-                entry.quotas(now).into_iter().map(|text| {
-                    label(text, 12., MUTED).whitespace_nowrap().flex_shrink_0()
-                })
-            ))
+            .when_some(entry.weekly_bar(now), |d, bar| {
+                d.child(
+                    row()
+                        .child(strip_label("Week"))
+                        .child(bar.track())
+                        .child(strip_value(bar.summary())),
+                )
+            })
             .when_some(
                 match entry {
                     Entry::Api(g) => g.disabled,
@@ -813,7 +915,6 @@ impl Relay {
     }
 
     fn oauth_row(&self, entry: &Entry, a: &Account, cx: &Context<Self>) -> Div {
-        let usage = a.health.usage.as_ref();
         let sub = if entry.provider().is_none() {
             provider_title(&a.provider)
         } else {
@@ -831,38 +932,15 @@ impl Relay {
                 d.child(
                     stack()
                         .bg(paint(SOFT))
-                        .group_hover("account-card",|s|s.bg(paint(CARD_HOVER)))
+                        .group_hover("account-card", |s| s.bg(paint(CARD_HOVER)))
                         .px(px(18.))
                         .pl(px(92.))
                         .py(px(12.))
                         .gap(px(9.))
-                        .child(fact(
-                            "Availability",
-                            label(
-                                match a.availability {
-                                    Availability::Enabled => "Enabled",
-                                    Availability::Disabled => {
-                                        "Disabled. The proxy skips this account and Relay does not check it."
-                                    }
-                                },
-                                13.,
-                                INK,
-                            ),
-                        ))
-                        .child(self.account_models(entry,cx))
+                        .child(fact("Usage", usage_section(a, Utc::now())))
+                        .child(fact("Resets", self.reset_section(a, cx)))
+                        .child(self.account_models(entry, cx))
                         .child(fact("Sign-in", label(a.health.auth_text(), 13., INK)))
-                        .child(fact(
-                            "Weekly usage",
-                            row()
-                                .child(label(a.health.quota_text(), 13., INK))
-                                .when_some(usage, |d, u| d.child(meter(u.used_percent))),
-                        ))
-                        .when_some(usage, |d, u| {
-                            d.child(fact(
-                                "Resets",
-                                label(short_time(u.resets_at), 13., INK),
-                            ))
-                        })
                         .when(!self.state.automatic, |d| {
                             d.child(fact(
                                 "Priority",
@@ -909,8 +987,8 @@ impl Relay {
                             ))
                         })
                         .child(fact("Account file", label(a.name.clone(), 12., MUTED)))
-                        .child(self.request_detail(&a.index,cx))
-                        .child(self.oauth_controls(a,cx)),
+                        .child(self.request_detail(&a.index, cx))
+                        .child(self.oauth_controls(a, cx)),
                 )
             })
     }
@@ -1001,18 +1079,6 @@ impl Relay {
                             label(endpoint_text(&g.endpoint), 13., INK),
                         ))
                         .child(fact(
-                            "Availability",
-                            label(
-                                if g.enabled() {
-                                    "Enabled"
-                                } else {
-                                    "Disabled. The proxy does not use this provider."
-                                },
-                                13.,
-                                INK,
-                            ),
-                        ))
-                        .child(fact(
                             "Health",
                             label(health, 13., if g.issue.is_some() { RED } else { INK }),
                         ))
@@ -1097,6 +1163,79 @@ impl Requests {
 }
 
 impl Relay {
+    fn reset_section(&self, a: &Account, cx: &Context<Self>) -> Div {
+        let ready = self.account_ready(a) && a.availability == Availability::Enabled;
+        match ResetState::new(&self.state, a, Utc::now()) {
+            ResetState::Unknown => label("Unknown · select Check quota / health", 12., MUTED),
+            ResetState::NoneAvailable => label("No resets available", 12., MUTED),
+            ResetState::Available {
+                total,
+                items,
+                redeemable,
+            } => stack()
+                .gap(px(8.))
+                .child(row().child(chip(format!("{total} available"), Tone::Good)))
+                .children(
+                    items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, credit)| self.reset_row(a, i, credit, ready && redeemable, cx)),
+                ),
+        }
+    }
+
+    fn reset_row(
+        &self,
+        a: &Account,
+        i: usize,
+        credit: &Credit,
+        ready: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let detail = format!(
+            "Use one {} from grant {} for {} ({})? {} available. Expiry: {}. This changes the provider quota and cannot be undone.",
+            credit.label,
+            credit.id,
+            a.label,
+            a.name,
+            credit.count,
+            if credit.expires.is_empty() {
+                "not reported"
+            } else {
+                &credit.expires
+            }
+        );
+        let text = stack()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(bold(credit.label.clone(), 13., INK))
+            .child(label(credit_meta(credit), 12., MUTED));
+        let account = a.clone();
+        let credit = credit.clone();
+        row().child(text).child(button(
+            ("redeem", i),
+            "Use reset",
+            "",
+            ready && credit.count > 0,
+            move |v, w, cx| {
+                v.open_action(
+                    format!("Confirm reset for {}", account.label),
+                    detail.clone(),
+                    account.name.clone(),
+                    Command::Redeem {
+                        index: account.index.clone(),
+                        identity: account.identity.clone(),
+                        credit: credit.clone(),
+                    },
+                    w,
+                    cx,
+                )
+            },
+            cx,
+        ))
+    }
+
     fn request_strip(&self, indices: &[String]) -> Div {
         let now = Utc::now();
         let fresh = self.state.running && self.state.activity.fresh(now);
@@ -1185,9 +1324,11 @@ impl Relay {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Filter, Requests, Snapshot, Utc, WeeklyBar};
+    use super::{
+        Entry, Filter, QuotaBarState, Requests, ResetState, Snapshot, UsageBarRow, Utc, credit_meta,
+    };
     use crate::ui::{AMBER, RED, VIOLET};
-    use crate::worker::Availability;
+    use crate::worker::{Account, Availability, Credit};
     use chrono::{DateTime, Duration};
     use serde_json::json;
 
@@ -1199,30 +1340,112 @@ mod tests {
         state
     }
 
+    fn account<'a>(state: &'a Snapshot, name: &str) -> &'a Account {
+        state.accounts.iter().find(|a| a.name == name).unwrap()
+    }
+
     #[test]
-    fn headers_use_remaining_quota_and_expire_each_window_at_its_own_reset() {
+    fn usage_rows_show_every_window_in_order_and_expire_each_at_its_own_reset() {
         let now = Utc::now();
         let reset = now + Duration::days(5) + Duration::hours(4) + Duration::minutes(1);
+        let active = |used_percent| QuotaBarState::Active {
+            used_percent,
+            resets_at: reset,
+        };
+        assert_eq!(active(42.).detail(now), "42% used · 5d:04h:01m");
         assert_eq!(
-            super::quota_text("Fable", Some((18.25, reset)), now),
-            "Fable 81.8% left · 5d:04h:01m"
+            active(100.).detail(reset - Duration::seconds(30)),
+            "100% used · <1m"
         );
         assert_eq!(
-            super::quota_text("Weekly", Some((10., reset)), reset),
-            "Weekly unknown"
-        );
-        assert_eq!(
-            super::quota_text("5h", Some((100., reset)), reset - Duration::seconds(30)),
-            "5h 0% left · <1m"
+            active(7.).detail(reset - Duration::minutes(61)),
+            "7% used · 1h:01m"
         );
         let state = demo();
-        let entries = state.entries();
-        let week = entries[0].quotas(now + Duration::hours(4));
-        assert!(week[0].starts_with("Weekly 58% left"));
-        assert_eq!(week[1], "5h unknown");
-        assert!(week[2].starts_with("Opus 37% left"));
-        assert!(week[3].starts_with("Fable 88% left"));
-        assert_eq!(entries[7].quotas(now), ["No provider quota"]);
+        let work = account(&state, "claude-work.json");
+        let later = now + Duration::hours(4);
+        let rows = UsageBarRow::all(work, later);
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Weekly", "5h", "Opus", "Fable"]);
+        assert!(rows[0].state.detail(later).starts_with("42% used · "));
+        assert_eq!(rows[1].state, QuotaBarState::Unknown);
+        assert_eq!(rows[1].state.detail(later), "Unknown");
+        assert!(rows[2].state.detail(later).starts_with("63% used · 3d:"));
+        assert!(rows[3].state.detail(later).starts_with("12% used · 5d:"));
+
+        let mut sonnet = work.clone();
+        let mut extra = sonnet.additional.scoped[0].clone();
+        extra.name = "Sonnet".into();
+        sonnet.additional.scoped.push(extra);
+        let names: Vec<_> = UsageBarRow::all(&sonnet, now)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(names, ["Weekly", "5h", "Opus", "Fable", "Sonnet"]);
+
+        let mut disabled = work.clone();
+        disabled.availability = Availability::Disabled;
+        assert!(
+            UsageBarRow::all(&disabled, now)
+                .iter()
+                .all(|r| r.state == QuotaBarState::Disabled && r.state.detail(now) == "Disabled")
+        );
+        let codex = account(&state, "codex-night.json");
+        let names: Vec<_> = UsageBarRow::all(codex, now)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(names, ["Weekly", "5h"]);
+    }
+
+    #[test]
+    fn resets_list_usable_credits_only_for_the_checked_identity() {
+        let mut state = demo();
+        let now = Utc::now();
+        let work = account(&state, "claude-work.json").clone();
+        let ResetState::Available {
+            total,
+            items,
+            redeemable,
+        } = ResetState::new(&state, &work, now)
+        else {
+            panic!("demo has a reset");
+        };
+        assert_eq!((total, items.len(), redeemable), (2, 1, true));
+        assert_eq!(items[0].label, "Weekly reset (demo)");
+        assert!(credit_meta(items[0]).starts_with("2 left · Expires "));
+
+        let template = items[0].clone();
+        let credit = |count, expires: &str| Credit {
+            count,
+            expires: expires.into(),
+            label: "5-hour reset".into(),
+            ..template.clone()
+        };
+        assert_eq!(credit_meta(&credit(1, "")), "1 left");
+        assert_eq!(credit_meta(&credit(1, "soon")), "1 left · Expires soon");
+        let credits = &mut state.credits.get_mut(&work.index).unwrap().credits;
+        credits.push(credit(3, &(now - Duration::hours(1)).to_rfc3339()));
+        credits.push(credit(0, ""));
+        credits.push(credit(4, ""));
+        let ResetState::Available { total, items, .. } = ResetState::new(&state, &work, now) else {
+            panic!("usable resets remain");
+        };
+        assert_eq!(total, 6);
+        assert_eq!(items.iter().map(|c| c.count).collect::<Vec<_>>(), [2, 4]);
+
+        let credits = &mut state.credits.get_mut(&work.index).unwrap().credits;
+        credits.iter_mut().for_each(|c| c.count = 0);
+        assert_eq!(
+            ResetState::new(&state, &work, now),
+            ResetState::NoneAvailable
+        );
+
+        let mut other = work.clone();
+        other.identity = "changed".into();
+        assert_eq!(ResetState::new(&state, &other, now), ResetState::Unknown);
+        state.credits.get_mut(&work.index).unwrap().known = false;
+        assert_eq!(ResetState::new(&state, &work, now), ResetState::Unknown);
     }
 
     #[test]
@@ -1260,21 +1483,21 @@ mod tests {
             ("100% used".into(), RED)
         );
         assert_eq!(
-            bar(Availability::Enabled, Some((140., reset))),
-            WeeklyBar::Used(100.)
+            bar(Availability::Enabled, Some((140., reset))).used(),
+            Some(100.)
         );
         assert_eq!(
-            bar(Availability::Enabled, Some((-5., reset))),
-            WeeklyBar::Used(0.)
+            bar(Availability::Enabled, Some((-5., reset))).used(),
+            Some(0.)
         );
         for usage in [Some((40., now)), Some((f64::NAN, reset)), None] {
-            assert_eq!(bar(Availability::Enabled, usage), WeeklyBar::Unknown);
+            assert_eq!(bar(Availability::Enabled, usage), QuotaBarState::Unknown);
         }
         assert_eq!(bar(Availability::Enabled, None).summary(), "—");
         let disabled = bar(Availability::Disabled, Some((40., reset)));
         assert_eq!(
             (disabled.summary(), disabled),
-            ("Disabled".into(), WeeklyBar::Disabled)
+            ("Disabled".into(), QuotaBarState::Disabled)
         );
 
         for entry in state.entries() {
