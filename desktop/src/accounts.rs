@@ -202,25 +202,24 @@ impl QuotaBarState {
         }
     }
 
-    fn detail(&self, now: DateTime<Utc>) -> String {
+    fn detail(&self, now: DateTime<Utc>) -> (String, Option<String>) {
         match self {
             Self::Active {
                 used_percent,
                 resets_at,
-            } => format!(
-                "{}% used · {}",
-                percent(*used_percent),
-                countdown(*resets_at, now)
+            } => (
+                format!("{}% used", percent(*used_percent)),
+                Some(countdown(*resets_at, now)),
             ),
-            Self::Disabled => "Disabled".into(),
-            Self::Unknown => "Unknown".into(),
+            Self::Disabled => ("Disabled".into(), None),
+            Self::Unknown => ("Unknown".into(), None),
         }
     }
 
-    fn track(&self) -> Div {
+    fn track(&self, height: f32) -> Div {
         div()
             .flex_1()
-            .h(px(6.))
+            .h(px(height))
             .rounded_full()
             .bg(paint(TRACK))
             .child(
@@ -266,33 +265,87 @@ impl UsageBarRow {
     }
 
     fn view(&self, now: DateTime<Utc>) -> Div {
+        let (used, reset) = self.state.detail(now);
+        let used = if reset.is_some() {
+            bold(used, 12., INK)
+        } else {
+            label(used, 12., MUTED)
+        };
         row()
             .child(
-                label(self.name.clone(), 12., MUTED)
-                    .w(px(72.))
+                label(self.name.clone(), 12., INK)
+                    .w(px(76.))
                     .flex_shrink_0()
                     .truncate(),
             )
-            .child(self.state.track())
+            .child(self.state.track(7.))
             .child(
                 row()
-                    .min_w(px(150.))
+                    .gap(px(4.))
+                    .min_w(px(152.))
                     .flex_shrink_0()
                     .justify_end()
-                    .child(label(self.state.detail(now), 12., MUTED).whitespace_nowrap()),
+                    .child(used.whitespace_nowrap())
+                    .when_some(reset, |d, reset| {
+                        d.child(label(format!("· {reset}"), 12., MUTED).whitespace_nowrap())
+                    }),
             )
     }
 }
 
-fn usage_section(a: &Account, now: DateTime<Utc>) -> Div {
-    let reason = match (a.availability, a.health.quota) {
-        (Availability::Enabled, Check::Unknown(why)) => Some(why.to_string()),
-        _ => None,
-    };
-    stack()
-        .gap(px(6.))
-        .children(UsageBarRow::all(a, now).iter().map(|bar| bar.view(now)))
-        .when_some(reason, |d, why| d.child(label(why, 12., MUTED)))
+fn reset_badge(state: Option<&ResetState>) -> (String, Tone) {
+    match state {
+        None => ("Disabled".into(), Tone::Quiet),
+        Some(ResetState::Unknown) => ("Not checked".into(), Tone::Quiet),
+        Some(ResetState::NoneAvailable) => ("None".into(), Tone::Quiet),
+        Some(ResetState::Available { total, .. }) => (format!("{total} available"), Tone::Good),
+    }
+}
+
+enum Models {
+    Unavailable(&'static str),
+    Sets {
+        hint: Option<&'static str>,
+        sets: Vec<ModelSet>,
+    },
+}
+
+struct ModelSet {
+    key: Option<String>,
+    title: Option<String>,
+    access: Result<Vec<ModelAccess>, &'static str>,
+}
+
+impl Models {
+    fn single(hint: &'static str, models: Vec<ModelAccess>) -> Self {
+        Self::Sets {
+            hint: Some(hint),
+            sets: vec![ModelSet {
+                key: None,
+                title: None,
+                access: Ok(models),
+            }],
+        }
+    }
+
+    fn summary(&self) -> Option<(String, Tone)> {
+        let Self::Sets { sets, .. } = self else {
+            return None;
+        };
+        let (on, total) = sets
+            .iter()
+            .filter_map(|s| s.access.as_ref().ok())
+            .flatten()
+            .fold((0, 0), |(on, total), m| {
+                (on + usize::from(m.enabled), total + 1)
+            });
+        (total > 0).then(|| {
+            (
+                format!("{on}/{total} enabled"),
+                if on < total { Tone::Warn } else { Tone::Quiet },
+            )
+        })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -351,9 +404,11 @@ fn strip_label(text: &'static str) -> Div {
     label(text, 11., MUTED).w(px(34.)).flex_shrink_0()
 }
 
+const STRIP_VALUE: f32 = 68.;
+
 fn strip_value(text: String) -> Div {
     row()
-        .min_w(px(74.))
+        .w(px(STRIP_VALUE))
         .flex_shrink_0()
         .justify_end()
         .child(label(text, 11., MUTED).whitespace_nowrap())
@@ -580,22 +635,24 @@ impl Relay {
                 )
             })
             .children(shown.into_iter().map(|entry| {
-                let card = match entry {
+                match entry {
                     Entry::OAuth(account) => self.oauth_row(entry, account, cx),
                     Entry::Api(group) => self.api_row(entry, group, cx),
-                };
-                let key = entry.key();
-                card.id(key.clone())
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .group("account-card")
-                    .hover(|s| s.bg(paint(CARD_HOVER)))
-                    .focus(|s| s.border_color(paint(VIOLET)))
-                    .on_click(cx.listener(move |v, _, _, cx| v.toggle(&key, cx)))
+                }
+                .id(entry.key())
             }))
     }
 
-    fn entry_header(&self, entry: &Entry, sub: String, cx: &Context<Self>) -> Div {
+    fn account_ready(&self, a: &Account) -> bool {
+        self.state.running
+            && !self.state.busy
+            && self
+                .state
+                .bound(&a.index)
+                .is_some_and(|i| !a.identity.is_empty() && i.identity == a.identity)
+    }
+
+    fn entry_header(&self, entry: &Entry, sub: String, cx: &Context<Self>) -> Stateful<Div> {
         let key = entry.key();
         let open = self.expanded.contains(&key);
         let indices = entry.indices(&self.state);
@@ -666,20 +723,17 @@ impl Relay {
                 )
             }
         };
-        let badge = match entry {
-            Entry::OAuth(_) => chip("OAuth", Tone::Brand),
-            Entry::Api(_) => chip("API key", Tone::Warn),
+        let icon = match (entry, entry.provider()) {
+            (_, Some(Provider::Claude)) => glyph("Claude", CLAUDE),
+            (_, Some(Provider::Codex)) => glyph("Codex", VIOLET),
+            (Entry::Api(_), None) => glyph("key", MUTED),
+            (Entry::OAuth(_), None) => glyph("Accounts", MUTED),
         };
+        let weekly = entry.weekly_bar(now);
         let details = row()
             .flex_1()
             .min_w_0()
-            .child(badge.w(px(64.)).flex().justify_center())
-            .when_some(entry.provider(), |d, provider| {
-                d.child(match provider {
-                    Provider::Claude => glyph("Claude", CLAUDE),
-                    Provider::Codex => glyph("Codex", VIOLET),
-                })
-            })
+            .child(icon)
             .child(
                 stack()
                     .flex_1()
@@ -699,13 +753,20 @@ impl Relay {
             .px(px(18.))
             .py(px(12.))
             .gap(px(7.))
+            .border_t_1()
+            .border_color(paint(LINE))
             .child(row().child(details).child(switch))
-            .child(self.request_strip(&indices))
-            .when_some(entry.weekly_bar(now), |d, bar| {
+            .child(
+                self.request_strip(&indices)
+                    .when(weekly.is_some(), |d| {
+                        d.child(div().w(px(STRIP_VALUE)).flex_shrink_0())
+                    }),
+            )
+            .when_some(weekly, |d, bar| {
                 d.child(
                     row()
                         .child(strip_label("Week"))
-                        .child(bar.track())
+                        .child(bar.track(6.))
                         .child(strip_value(bar.summary())),
                 )
             })
@@ -741,122 +802,140 @@ impl Relay {
                         .child(settings_link("api-settings", cx)),
                 )
             })
+            .id("header")
+            .tab_index(0)
+            .cursor_pointer()
+            .group("account-card")
+            .hover(|s| s.bg(paint(CARD_HOVER)))
+            .focus(|s| s.border_color(paint(VIOLET)))
+            .on_click(cx.listener(move |v, _, _, cx| v.toggle(&key, cx)))
     }
 
-    fn account_models(&self, entry: &Entry, cx: &Context<Self>) -> Div {
-        let key = format!("models:{}", entry.key());
-        let open = self.expanded.contains(&key);
-        let mut content = stack().gap(px(6.)).child(row().child(button(
-            "account-models",
-            "Models",
-            if open { "up" } else { "down" },
-            true,
-            move |v, _, cx| v.toggle(&key, cx),
-            cx,
-        )));
-        if !open {
-            return content;
-        }
+    fn models(&self, entry: &Entry) -> Models {
         if entry.disabled() {
-            return content.child(label("Enable this account to change models.", 12., MUTED));
+            return Models::Unavailable("Enable this account to change models.");
         }
         match entry {
-            Entry::OAuth(a) => {
-                let Some(identity) = self
-                    .state
-                    .bound(&a.index)
-                    .filter(|i| i.identity == a.identity && !i.disabled)
-                else {
-                    return content.child(label(
-                        "Refresh to load current model access.",
-                        12.,
-                        MUTED,
-                    ));
-                };
-                if identity.model_access.is_empty() {
-                    return content.child(label(
-                        "No editable models. Check provider support and exclusion rules.",
-                        12.,
-                        MUTED,
-                    ));
-                }
-                content
-                    .child(label(
-                        "Only this sign-in. Each switch includes its aliases.",
-                        12.,
-                        MUTED,
-                    ))
-                    .child(self.model_rows(entry, None, &identity.model_access, cx))
+            Entry::OAuth(a) => match self
+                .state
+                .bound(&a.index)
+                .filter(|i| i.identity == a.identity && !i.disabled)
+            {
+                None => Models::Unavailable("Refresh to load current model access."),
+                Some(i) if i.model_access.is_empty() => Models::Unavailable(
+                    "No editable models. Check provider support and exclusion rules.",
+                ),
+                Some(i) => Models::single(
+                    "Only this sign-in. Each switch includes its aliases.",
+                    i.model_access.clone(),
+                ),
+            },
+            Entry::Api(g) if g.issue.is_some() => {
+                Models::Unavailable("Fix this provider before changing models.")
             }
-            Entry::Api(g) => {
-                if g.issue.is_some() {
-                    return content.child(label(
-                        "Fix this provider before changing models.",
-                        12.,
-                        MUTED,
-                    ));
-                }
-                if self.state.running {
-                    content = content.child(
-                        row()
-                            .child(label("Stop the proxy to change API models.", 12., MUTED))
-                            .child(settings_link("model-settings", cx)),
-                    );
-                }
-                if g.kind == Kind::OpenAiCompatible {
-                    let mut models: Vec<_> = g
-                        .models
-                        .iter()
-                        .map(|m| m.name.clone())
-                        .chain(g.disabled_models.iter().cloned())
-                        .collect();
-                    models.sort();
-                    models.dedup();
-                    let choices: Vec<_> = models
+            Entry::Api(g) if g.kind == Kind::OpenAiCompatible => {
+                let mut models: Vec<_> = g
+                    .models
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .chain(g.disabled_models.iter().cloned())
+                    .collect();
+                models.sort();
+                models.dedup();
+                Models::single(
+                    "All keys in this group share these models and aliases.",
+                    models
                         .into_iter()
                         .map(|id| ModelAccess {
                             enabled: !g.disabled_models.contains(&id),
                             id,
                         })
-                        .collect();
-                    return content
-                        .child(label(
-                            "All keys in this group share these models and aliases.",
-                            12.,
-                            MUTED,
-                        ))
-                        .child(self.model_rows(entry, None, &choices, cx));
-                }
-                if !g.disabled_models.is_empty() {
-                    return content.child(label(
-                        "Provider switches control this group. Review the configuration.",
-                        12.,
-                        MUTED,
-                    ));
-                }
-                for (i, k) in g.keys.iter().enumerate() {
-                    if g.keys.len() > 1 {
-                        content =
-                            content.child(bold(format!("Key {} · {}", i + 1, k.masked), 12., INK));
-                    }
-                    if k.all_excluded {
-                        content =
-                            content.child(label("All models excluded for this key.", 12., MUTED));
-                        continue;
-                    }
-                    let known = self
-                        .state
-                        .known_models
-                        .get(&k.id)
-                        .map_or(&[][..], Vec::as_slice);
-                    content = content.child(
-                        self.model_rows(entry, Some(&k.id), &k.access.choices(known), cx)
-                            .id(("key-models", i)),
-                    );
-                }
-                content
+                        .collect(),
+                )
             }
+            Entry::Api(g) if !g.disabled_models.is_empty() => Models::Unavailable(
+                "Provider switches control this group. Review the configuration.",
+            ),
+            Entry::Api(g) => Models::Sets {
+                hint: None,
+                sets: g
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| ModelSet {
+                        key: Some(k.id.clone()),
+                        title: (g.keys.len() > 1).then(|| format!("Key {} · {}", i + 1, k.masked)),
+                        access: if k.all_excluded {
+                            Err("All models excluded for this key.")
+                        } else {
+                            let known = self
+                                .state
+                                .known_models
+                                .get(&k.id)
+                                .map_or(&[][..], Vec::as_slice);
+                            Ok(k.access.choices(known))
+                        },
+                    })
+                    .collect(),
+            },
         }
+    }
+
+    fn models_card(&self, entry: &Entry, cx: &Context<Self>) -> Div {
+        let key = format!("models:{}", entry.key());
+        let open = self.expanded.contains(&key);
+        let models = self.models(entry);
+        let header = row()
+            .id("models-toggle")
+            .tab_index(0)
+            .cursor_pointer()
+            .group("models-toggle")
+            .child(bold("Models", 12., INK))
+            .when_some(models.summary(), |d, (text, tone)| {
+                d.child(chip(text, tone))
+            })
+            .child(div().flex_1())
+            .child(
+                glyph(if open { "up" } else { "down" }, MUTED)
+                    .group_hover("models-toggle", |s| s.text_color(paint(VIOLET))),
+            )
+            .on_click(cx.listener(move |v, _, _, cx| v.toggle(&key, cx)));
+        let card = subcard().child(header);
+        if !open {
+            return card;
+        }
+        let body = stack()
+            .gap(px(6.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(paint(LINE));
+        let body = match models {
+            Models::Unavailable(text) => body.child(label(text, 12., MUTED)),
+            Models::Sets { hint, sets } => body
+                .when(self.state.running && matches!(entry, Entry::Api(_)), |d| {
+                    d.child(
+                        row()
+                            .child(
+                                label("Stop the proxy to change API models.", 12., MUTED).flex_1(),
+                            )
+                            .child(settings_link("model-settings", cx)),
+                    )
+                })
+                .when_some(hint, |d, hint| d.child(label(hint, 12., MUTED)))
+                .children(sets.into_iter().enumerate().map(|(i, set)| {
+                    let models = stack()
+                        .gap(px(6.))
+                        .when_some(set.title, |d, title| d.child(bold(title, 12., INK)));
+                    match set.access {
+                        Err(note) => models.child(label(note, 12., MUTED)),
+                        Ok(list) => models.child(
+                            self.model_rows(entry, set.key.as_ref(), &list, cx)
+                                .id(("key-models", i)),
+                        ),
+                    }
+                })),
+        };
+        card.child(body)
     }
 
     fn model_rows(
@@ -921,83 +1000,238 @@ impl Relay {
             String::new()
         };
         let open = self.expanded.contains(&entry.key());
-        let editable =
-            self.state.running && !self.state.busy && a.availability == Availability::Enabled;
-        let priority = a.priority;
+        let ready = self.account_ready(a);
         stack()
-            .border_t_1()
-            .border_color(paint(LINE))
             .child(self.entry_header(entry, sub, cx))
             .when(open, |d| {
                 d.child(
-                    stack()
-                        .bg(paint(SOFT))
-                        .group_hover("account-card", |s| s.bg(paint(CARD_HOVER)))
-                        .px(px(18.))
-                        .pl(px(92.))
-                        .py(px(12.))
-                        .gap(px(9.))
-                        .child(fact("Usage", usage_section(a, Utc::now())))
-                        .child(fact("Resets", self.reset_section(a, cx)))
-                        .child(self.account_models(entry, cx))
-                        .child(fact("Sign-in", label(a.health.auth_text(), 13., INK)))
-                        .when(!self.state.automatic, |d| {
-                            d.child(fact(
-                                "Priority",
-                                row()
-                                    .child(button(
-                                        "down",
-                                        "−",
-                                        "",
-                                        editable && priority.checked_sub(1).is_some(),
-                                        {
-                                            let name = a.name.clone();
-                                            move |v, _, cx| {
-                                                v.send(
-                                                    Command::SetPriority(
-                                                        name.clone(),
-                                                        priority.saturating_sub(1),
-                                                    ),
-                                                    cx,
-                                                )
-                                            }
-                                        },
-                                        cx,
-                                    ))
-                                    .child(bold(priority.to_string(), 14., INK))
-                                    .child(button(
-                                        "up",
-                                        "+",
-                                        "",
-                                        editable && priority.checked_add(1).is_some(),
-                                        {
-                                            let name = a.name.clone();
-                                            move |v, _, cx| {
-                                                v.send(
-                                                    Command::SetPriority(
-                                                        name.clone(),
-                                                        priority.saturating_add(1),
-                                                    ),
-                                                    cx,
-                                                )
-                                            }
-                                        },
-                                        cx,
-                                    )),
-                            ))
+                    drawer()
+                        .when(matches!(a.health.auth, Check::Failed(_)), |d| {
+                            d.child(
+                                notice(a.health.auth_text(), Tone::Bad).when_some(
+                                    relink(a),
+                                    |d, relink| {
+                                        d.child(button(
+                                            "relink-alert",
+                                            "Relink",
+                                            "",
+                                            ready,
+                                            relink,
+                                            cx,
+                                        ))
+                                    },
+                                ),
+                            )
                         })
-                        .child(fact("Account file", label(a.name.clone(), 12., MUTED)))
-                        .child(self.request_detail(&a.index, cx))
-                        .child(self.oauth_controls(a, cx)),
+                        .when_some(self.cooldown_alert(&a.index, cx), |d, alert| d.child(alert))
+                        .child(self.usage_card(a, ready, cx))
+                        .child(self.reset_card(a, ready, cx))
+                        .child(self.models_card(entry, cx))
+                        .when(!self.state.automatic, |d| {
+                            d.child(self.priority_stepper(a, cx))
+                        })
+                        .child(
+                            row()
+                                .child(label(a.name.clone(), 11., MUTED).flex_1().min_w_0().truncate())
+                                .when_some(relink(a), |d, relink| {
+                                    d.child(button("relink", "Relink", "", ready, relink, cx))
+                                })
+                                .child(button(
+                                    "rename",
+                                    "Rename",
+                                    "",
+                                    ready,
+                                    account_command(
+                                        a,
+                                        "Rename",
+                                        "label",
+                                        String::new(),
+                                        "Change the label for this Relay sign-in.",
+                                    ),
+                                    cx,
+                                ))
+                                .child(danger_button(
+                                    "delete",
+                                    "Delete…",
+                                    ready,
+                                    account_command(
+                                        a,
+                                        "Delete",
+                                        "delete",
+                                        a.name.clone(),
+                                        "Delete only this Relay sign-in. Sign in again to restore access.",
+                                    ),
+                                    cx,
+                                )),
+                        ),
                 )
             })
+    }
+
+    fn usage_card(&self, a: &Account, ready: bool, cx: &Context<Self>) -> Div {
+        let now = Utc::now();
+        let reason = match (a.availability, a.health.quota) {
+            (Availability::Enabled, Check::Unknown(why)) => Some(why.to_string()),
+            _ => None,
+        };
+        let index = a.index.clone();
+        subcard()
+            .child(
+                row()
+                    .child(bold("Usage", 12., INK))
+                    .child(div().flex_1())
+                    .when_some(a.checked_at, |d, at| {
+                        d.child(label(format!("Checked {}", short_time(at)), 11., MUTED))
+                    })
+                    .child(button(
+                        "oauth-check",
+                        "Check quota",
+                        "Refresh",
+                        ready && a.availability == Availability::Enabled,
+                        move |v, _, cx| v.send(Command::CheckAccounts(Some(index.clone())), cx),
+                        cx,
+                    )),
+            )
+            .children(UsageBarRow::all(a, now).iter().map(|bar| bar.view(now)))
+            .when_some(reason, |d, why| d.child(label(why, 12., MUTED)))
+            .when_some(self.state.checks.get(&a.index), |d, note| {
+                d.child(label(note.clone(), 11., MUTED))
+            })
+    }
+
+    fn reset_card(&self, a: &Account, ready: bool, cx: &Context<Self>) -> Div {
+        let state = (a.availability != Availability::Disabled)
+            .then(|| ResetState::new(&self.state, a, Utc::now()));
+        let (badge, tone) = reset_badge(state.as_ref());
+        let header = row()
+            .child(bold("Resets", 12., INK))
+            .child(chip(badge, tone))
+            .child(div().flex_1())
+            .when(a.provider == "claude", |d| {
+                let account = a.clone();
+                let detail = "Open claude.ai/settings/usage. Verify the account in the browser before using a reset. Relay sends no credentials to the browser.";
+                d.child(button(
+                    "usage-page",
+                    "Usage page",
+                    "open",
+                    ready,
+                    move |v, w, cx| {
+                        v.open_action(
+                            format!("Usage page for {}", account.label),
+                            detail.into(),
+                            String::new(),
+                            Command::OpenUsage {
+                                index: account.index.clone(),
+                                identity: account.identity.clone(),
+                            },
+                            w,
+                            cx,
+                        )
+                    },
+                    cx,
+                ))
+            });
+        let card = subcard().child(header);
+        let note = |text| label(text, 12., MUTED);
+        match state {
+            None => card.child(note("Unavailable while account is disabled.")),
+            Some(ResetState::Unknown) => {
+                card.child(note("Select Check quota above to load reset credits."))
+            }
+            Some(ResetState::NoneAvailable) => {
+                card.child(note("No reset credits available on this account."))
+            }
+            Some(ResetState::Available {
+                items, redeemable, ..
+            }) => card.children(items.into_iter().enumerate().map(|(i, credit)| {
+                self.reset_row(a, i, credit, ready && redeemable, cx)
+                    .when(i > 0, |d| {
+                        d.pt(px(8.)).border_t_1().border_color(paint(LINE))
+                    })
+            })),
+        }
+    }
+
+    fn priority_stepper(&self, a: &Account, cx: &Context<Self>) -> Div {
+        let editable =
+            self.state.running && !self.state.busy && a.availability == Availability::Enabled;
+        let priority = a.priority;
+        let step = |id, title, next: Option<i32>| {
+            let name = a.name.clone();
+            button(
+                id,
+                title,
+                "",
+                editable && next.is_some(),
+                move |v, _, cx| {
+                    if let Some(next) = next {
+                        v.send(Command::SetPriority(name.clone(), next), cx)
+                    }
+                },
+                cx,
+            )
+        };
+        subcard().child(
+            row()
+                .child(
+                    stack()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(bold("Priority", 12., INK))
+                        .child(label("Higher goes first", 11., MUTED)),
+                )
+                .child(step("down", "−", priority.checked_sub(1)))
+                .child(bold(priority.to_string(), 14., INK))
+                .child(step("up", "+", priority.checked_add(1))),
+        )
     }
 
     fn key_detail(&self, group: &ProviderGroup, k: usize, cx: &Context<Self>) -> Div {
         let key = &group.keys[k];
         let id = key.id.clone();
-        let header = row()
-            .child(label(key.masked.clone(), 13., INK).font_family("Menlo"))
+        let index = self.state.key_index(&key.id).filter(|_| !key.all_excluded);
+        let ready = !self.state.busy
+            && group.enabled()
+            && index
+                .as_ref()
+                .is_some_and(|i| self.state.bound(i).is_some());
+        let selected = index.clone();
+        stack()
+            .gap(px(6.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(paint(LINE))
+            .child(
+                row()
+                    .child(
+                        label(key.masked.clone(), 13., INK)
+                            .font_family("Menlo")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(button(
+                        ("copy-key", k),
+                        "Copy",
+                        "copy",
+                        !self.state.busy && !self.state.demo,
+                        move |v, _, cx| v.send(Command::CopyApiKey(id.clone()), cx),
+                        cx,
+                    ))
+                    .child(button(
+                        ("api-check", k),
+                        "Check key",
+                        "",
+                        ready,
+                        move |v, _, cx| {
+                            if let Some(index) = &selected {
+                                v.send(Command::CheckAccounts(Some(index.clone())), cx)
+                            }
+                        },
+                        cx,
+                    )),
+            )
             .when(key.ignored_flag, |d| {
                 d.child(label(
                     "The proxy ignores this key’s disabled flag.",
@@ -1005,41 +1239,17 @@ impl Relay {
                     MUTED,
                 ))
             })
-            .child(div().flex_1())
-            .child(button(
-                ("copy-key", k),
-                "Copy",
-                "copy",
-                !self.state.busy && !self.state.demo,
-                move |v, _, cx| v.send(Command::CopyApiKey(id.clone()), cx),
-                cx,
-            ));
-        let detail = stack().gap(px(6.)).child(header);
-        if key.all_excluded {
-            return detail.child(label("Disabled · All models excluded", 12., MUTED));
-        }
-        let Some(auth_index) = self.state.key_index(&key.id) else {
-            return detail.when(group.enabled() && self.state.running, |d| {
-                d.child(label("Key activity unavailable", 12., MUTED))
-            });
-        };
-        let selected = auth_index.clone();
-        let ready = !self.state.busy && group.enabled() && self.state.bound(&auth_index).is_some();
-        detail
-            .when(group.keys.len() > 1, |d| {
-                d.child(self.request_strip(std::slice::from_ref(&auth_index)))
+            .when(key.all_excluded, |d| {
+                d.child(label("Disabled · All models excluded", 12., MUTED))
             })
-            .child(self.request_detail(&auth_index, cx))
-            .child(button(
-                ("api-check", k),
-                "Check key",
-                "",
-                ready,
-                move |v, _, cx| v.send(Command::CheckAccounts(Some(selected.clone())), cx),
-                cx,
-            ))
-            .when_some(self.state.checks.get(&auth_index), |d, n| {
-                d.child(label(n.clone(), 12., MUTED))
+            .when_some(index, |d, index| {
+                d.when(group.keys.len() > 1, |d| {
+                    d.child(self.request_strip(std::slice::from_ref(&index)))
+                })
+                .when_some(self.cooldown_alert(&index, cx), |d, alert| d.child(alert))
+                .when_some(self.state.checks.get(&index), |d, note| {
+                    d.child(label(note.clone(), 12., MUTED))
+                })
             })
     }
 
@@ -1053,56 +1263,44 @@ impl Relay {
             Kind::OpenAiCompatible => format!("{} · {keys}", g.kind.title()),
         };
         let open = self.expanded.contains(&entry.key());
-        let editable = self.can_edit();
-        let health = match g.issue {
-            Some(issue) => issue.to_string(),
-            None => {
-                "Check sends GET models to this configured endpoint. No generation request is sent."
-                    .into()
-            }
-        };
         stack()
-            .border_t_1()
-            .border_color(paint(LINE))
             .child(self.entry_header(entry, sub, cx))
             .when(open, |d| {
                 d.child(
-                    stack()
-                        .bg(paint(SOFT))
-                        .group_hover("account-card", |s| s.bg(paint(CARD_HOVER)))
-                        .px(px(18.))
-                        .pl(px(92.))
-                        .py(px(12.))
-                        .gap(px(9.))
-                        .child(fact(
-                            "Endpoint",
-                            label(endpoint_text(&g.endpoint), 13., INK),
-                        ))
-                        .child(fact(
-                            "Health",
-                            label(health, 13., if g.issue.is_some() { RED } else { INK }),
-                        ))
-                        .child(fact(
-                            "Keys",
-                            stack()
-                                .gap(px(12.))
-                                .children((0..g.keys.len()).map(|k| self.key_detail(g, k, cx))),
-                        ))
-                        .child(self.account_models(entry, cx))
-                        .when(g.headers > 0, |d| {
-                            d.child(fact(
-                                "Headers",
-                                label(
-                                    format!("{} custom headers. Values stay hidden.", g.headers),
-                                    13.,
-                                    INK,
-                                ),
-                            ))
+                    drawer()
+                        .when_some(g.issue, |d, issue| {
+                            d.child(notice(issue.to_string(), Tone::Bad))
                         })
                         .child(
+                            subcard()
+                                .child(
+                                    row().child(bold("Endpoint", 12., INK)).child(
+                                        label(endpoint_text(&g.endpoint), 12., MUTED)
+                                            .font_family("Menlo")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate(),
+                                    ),
+                                )
+                                .children((0..g.keys.len()).map(|k| self.key_detail(g, k, cx))),
+                        )
+                        .child(self.models_card(entry, cx))
+                        .child(
                             row()
-                                .flex_wrap()
-                                .pt(px(4.))
+                                .child(
+                                    label(
+                                        if g.headers > 0 {
+                                            format!("{} custom headers (hidden)", g.headers)
+                                        } else {
+                                            String::new()
+                                        },
+                                        11.,
+                                        MUTED,
+                                    )
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                                )
                                 .child(button(
                                     "edit",
                                     "Edit",
@@ -1114,11 +1312,10 @@ impl Relay {
                                     },
                                     cx,
                                 ))
-                                .child(button(
+                                .child(danger_button(
                                     "delete",
                                     "Delete…",
-                                    "",
-                                    editable,
+                                    self.can_edit(),
                                     {
                                         let group = g.clone();
                                         move |v, window, cx| v.open_confirm(&group, window, cx)
@@ -1131,11 +1328,51 @@ impl Relay {
     }
 }
 
+fn account_command(
+    a: &Account,
+    title: &'static str,
+    action: &'static str,
+    value: String,
+    detail: &'static str,
+) -> impl Fn(&mut Relay, &mut Window, &mut Context<Relay>) + 'static {
+    let account = a.clone();
+    move |v, window, cx| {
+        v.open_action(
+            format!("{title} · {}", account.label),
+            detail.into(),
+            account.name.clone(),
+            Command::AccountAction {
+                index: account.index.clone(),
+                identity: account.identity.clone(),
+                action: action.into(),
+                value: value.clone(),
+            },
+            window,
+            cx,
+        )
+    }
+}
+
+fn relink(a: &Account) -> Option<impl Fn(&mut Relay, &mut Window, &mut Context<Relay>) + 'static> {
+    let provider = Provider::parse(&a.provider)?;
+    let title = format!("Relink {}", a.label);
+    Some(
+        move |v: &mut Relay, w: &mut Window, cx: &mut Context<Relay>| {
+            v.open_action(
+            title.clone(),
+            "Sign in with this same account in the browser. A different account creates another sign-in.".into(),
+            String::new(),
+            Command::Login(provider),
+            w,
+            cx,
+        )
+        },
+    )
+}
+
 #[derive(Default)]
 struct Requests {
     bins: [Option<bool>; 30],
-    total: usize,
-    success: usize,
 }
 
 impl Requests {
@@ -1155,38 +1392,12 @@ impl Requests {
             }
             let bin = &mut result.bins[29 - age];
             *bin = Some(bin.unwrap_or(false) || sample.failed);
-            result.total += 1;
-            result.success += usize::from(!sample.failed);
         }
         result
     }
 }
 
 impl Relay {
-    fn reset_section(&self, a: &Account, cx: &Context<Self>) -> Div {
-        if a.availability == Availability::Disabled {
-            return label("Unavailable while disabled", 12., MUTED);
-        }
-        let ready = self.account_ready(a);
-        match ResetState::new(&self.state, a, Utc::now()) {
-            ResetState::Unknown => label("Unknown · select Check quota / health", 12., MUTED),
-            ResetState::NoneAvailable => label("No resets available", 12., MUTED),
-            ResetState::Available {
-                total,
-                items,
-                redeemable,
-            } => stack()
-                .gap(px(8.))
-                .child(row().child(chip(format!("{total} available"), Tone::Good)))
-                .children(
-                    items
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, credit)| self.reset_row(a, i, credit, ready && redeemable, cx)),
-                ),
-        }
-    }
-
     fn reset_row(
         &self,
         a: &Account,
@@ -1241,22 +1452,10 @@ impl Relay {
 
     fn request_strip(&self, indices: &[String]) -> Div {
         let now = Utc::now();
-        let fresh = self.state.running && self.state.activity.fresh(now);
-        let requests = if fresh {
+        let requests = if self.state.running && self.state.activity.fresh(now) {
             Requests::for_keys(&self.state.activity.samples, indices, now)
         } else {
             Requests::default()
-        };
-        let rate = if !fresh {
-            "—".into()
-        } else if requests.total == 0 {
-            "No attempts".into()
-        } else {
-            format!(
-                "{:.0}% · {} req",
-                requests.success as f64 * 100. / requests.total as f64,
-                requests.total
-            )
         };
         row()
             .child(strip_label("1h"))
@@ -1273,35 +1472,20 @@ impl Relay {
                         div().h(px(6.)).flex_1().rounded(px(1.)).bg(paint(tint))
                     })),
             )
-            .child(strip_value(rate))
     }
 
-    fn request_detail(&self, index: &str, cx: &Context<Self>) -> Div {
+    fn cooldown_alert(&self, index: &str, cx: &Context<Self>) -> Option<Div> {
         let now = Utc::now();
-        let activity = &self.state.activity;
-        if !activity.fresh(now) {
-            return label("Activity and cooldowns unavailable.", 12., MUTED);
-        }
-        let mut detail = stack()
-            .gap(px(5.))
-            .child(label(activity.stats(Some(index)), 12., INK))
-            .child(label(activity.scope(), 11., MUTED));
-        let Some(account) = self.state.bound(index).filter(|a| a.cooldowns.is_some()) else {
-            return detail.child(label("Local cooldowns unavailable", 12., MUTED));
-        };
-        if account.active(now).next().is_none() {
-            return detail.child(label("No local cooldowns", 12., MUTED));
+        let account = self.state.bound(index).filter(|a| a.cooldowns.is_some())?;
+        let timers: Vec<_> = account.active(now).map(|c| c.detail(now)).collect();
+        if timers.is_empty() {
+            return None;
         }
         let id = index.to_owned();
         let identity = account.identity.clone();
         let name = self.state.route_name(index);
-        detail = detail.children(
-            account
-                .active(now)
-                .map(|c| label(c.detail(now), 12., AMBER)),
-        );
         let warning = "Clear all local retry timers for this account. Relay can retry immediately. Provider limits still apply. No reset credit is spent.";
-        let action = button(
+        Some(notice(timers.join("\n"), Tone::Warn).child(button(
             SharedString::from(format!("clear-{index}")),
             "Clear local cooldown…",
             "",
@@ -1320,18 +1504,18 @@ impl Relay {
                 )
             },
             cx,
-        );
-        detail.child(row().child(action))
+        )))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Entry, Filter, QuotaBarState, Requests, ResetState, Snapshot, UsageBarRow, Utc, credit_meta,
+        Entry, Filter, ModelSet, Models, QuotaBarState, Requests, ResetState, Snapshot,
+        UsageBarRow, Utc, credit_meta, reset_badge,
     };
-    use crate::ui::{AMBER, RED, VIOLET};
-    use crate::worker::{Account, Availability, Credit};
+    use crate::ui::{AMBER, RED, Tone, VIOLET};
+    use crate::worker::{Account, Availability, Credit, ModelAccess};
     use chrono::{DateTime, Duration};
     use serde_json::json;
 
@@ -1355,14 +1539,15 @@ mod tests {
             used_percent,
             resets_at: reset,
         };
-        assert_eq!(active(42.).detail(now), "42% used · 5d:04h:01m");
+        let detail = |used: &str, reset: &str| (used.to_owned(), Some(reset.to_owned()));
+        assert_eq!(active(42.).detail(now), detail("42% used", "5d:04h:01m"));
         assert_eq!(
             active(100.).detail(reset - Duration::seconds(30)),
-            "100% used · <1m"
+            detail("100% used", "<1m")
         );
         assert_eq!(
             active(7.).detail(reset - Duration::minutes(61)),
-            "7% used · 1h:01m"
+            detail("7% used", "1h:01m")
         );
         let state = demo();
         let work = account(&state, "claude-work.json");
@@ -1370,11 +1555,17 @@ mod tests {
         let rows = UsageBarRow::all(work, later);
         let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["Weekly", "5h", "Opus", "Fable"]);
-        assert!(rows[0].state.detail(later).starts_with("42% used · "));
+        let (used, reset) = rows[0].state.detail(later);
+        assert_eq!(used, "42% used");
+        assert!(reset.is_some());
         assert_eq!(rows[1].state, QuotaBarState::Unknown);
-        assert_eq!(rows[1].state.detail(later), "Unknown");
-        assert!(rows[2].state.detail(later).starts_with("63% used · 3d:"));
-        assert!(rows[3].state.detail(later).starts_with("12% used · 5d:"));
+        assert_eq!(rows[1].state.detail(later), ("Unknown".into(), None));
+        let (used, reset) = rows[2].state.detail(later);
+        assert_eq!(used, "63% used");
+        assert!(reset.unwrap().starts_with("3d:"));
+        let (used, reset) = rows[3].state.detail(later);
+        assert_eq!(used, "12% used");
+        assert!(reset.unwrap().starts_with("5d:"));
 
         let mut sonnet = work.clone();
         let mut extra = sonnet.additional.scoped[0].clone();
@@ -1391,7 +1582,8 @@ mod tests {
         assert!(
             UsageBarRow::all(&disabled, now)
                 .iter()
-                .all(|r| r.state == QuotaBarState::Disabled && r.state.detail(now) == "Disabled")
+                .all(|r| r.state == QuotaBarState::Disabled
+                    && r.state.detail(now) == ("Disabled".into(), None))
         );
         let codex = account(&state, "codex-night.json");
         let names: Vec<_> = UsageBarRow::all(codex, now)
@@ -1415,6 +1607,10 @@ mod tests {
             panic!("demo has a reset");
         };
         assert_eq!((total, items.len(), redeemable), (2, 1, true));
+        assert_eq!(
+            reset_badge(Some(&ResetState::new(&state, &work, now))),
+            ("2 available".into(), Tone::Good)
+        );
         assert_eq!(items[0].label, "Weekly reset (demo)");
         assert!(credit_meta(items[0]).starts_with("2 left · Expires "));
 
@@ -1443,6 +1639,15 @@ mod tests {
             ResetState::new(&state, &work, now),
             ResetState::NoneAvailable
         );
+        assert_eq!(
+            reset_badge(Some(&ResetState::NoneAvailable)),
+            ("None".into(), Tone::Quiet)
+        );
+        assert_eq!(
+            reset_badge(Some(&ResetState::Unknown)),
+            ("Not checked".into(), Tone::Quiet)
+        );
+        assert_eq!(reset_badge(None), ("Disabled".into(), Tone::Quiet));
 
         let mut other = work.clone();
         other.identity = "changed".into();
@@ -1649,9 +1854,48 @@ mod tests {
             sample("a", -1, true),
         ];
         let group = Requests::for_keys(&samples, &["a".into(), "b".into()], now);
-        assert_eq!((group.success, group.total), (2, 3));
         assert_eq!(&group.bins[27..], &[Some(false), None, Some(true)]);
+        assert_eq!(group.bins.iter().flatten().count(), 2);
         let single = Requests::for_keys(&samples, &["a".into()], now);
         assert_eq!(single.bins[29], Some(false));
+    }
+
+    #[test]
+    fn model_summary_counts_enabled_models_across_listed_sets_only() {
+        let access = |enabled: &[bool]| {
+            Ok(enabled
+                .iter()
+                .enumerate()
+                .map(|(i, &enabled)| ModelAccess {
+                    id: format!("m{i}"),
+                    enabled,
+                })
+                .collect())
+        };
+        let set = |access| ModelSet {
+            key: None,
+            title: None,
+            access,
+        };
+        let models = Models::Sets {
+            hint: None,
+            sets: vec![
+                set(access(&[true, true])),
+                set(Err("All models excluded for this key.")),
+                set(access(&[true])),
+            ],
+        };
+        assert_eq!(models.summary(), Some(("3/3 enabled".into(), Tone::Quiet)));
+        let models = Models::Sets {
+            hint: None,
+            sets: vec![set(access(&[true, false, false]))],
+        };
+        assert_eq!(models.summary(), Some(("1/3 enabled".into(), Tone::Warn)));
+        let empty = Models::Sets {
+            hint: None,
+            sets: vec![set(access(&[]))],
+        };
+        assert_eq!(empty.summary(), None);
+        assert_eq!(Models::Unavailable("Refresh").summary(), None);
     }
 }

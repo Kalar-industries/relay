@@ -2,7 +2,7 @@ use crate::{
     Relay,
     accounts::ResetState,
     ui::*,
-    worker::{Account, Availability, Command, Provider, short_time},
+    worker::{Account, Availability, Provider},
 };
 use chrono::{DateTime, Utc};
 use gpui::{prelude::*, *};
@@ -152,118 +152,5 @@ impl Relay {
             )
             .w(px(98.)),
         )
-    }
-
-    pub fn account_ready(&self, a: &Account) -> bool {
-        self.state.running
-            && !self.state.busy
-            && self
-                .state
-                .bound(&a.index)
-                .is_some_and(|i| !a.identity.is_empty() && i.identity == a.identity)
-    }
-
-    pub fn oauth_controls(&self, a: &Account, cx: &Context<Self>) -> Div {
-        let enabled = self.account_ready(a);
-        let mut controls = row().flex_wrap().gap(px(6.));
-        for (title, action, value) in [
-            ("Edit label", "label", "".to_string()),
-            ("Delete", "delete", a.name.clone()),
-        ] {
-            let account = a.clone();
-            let detail = if action == "delete" {
-                "Delete only this Relay sign-in. Sign in again to restore access."
-            } else {
-                "Change the label for this Relay sign-in."
-            };
-            controls = controls.child(button(
-                action,
-                title,
-                "",
-                enabled,
-                move |v, window, cx| {
-                    let command = Command::AccountAction {
-                        index: account.index.clone(),
-                        identity: account.identity.clone(),
-                        action: action.into(),
-                        value: value.clone(),
-                    };
-                    v.open_action(
-                        format!("{title} · {}", account.label),
-                        detail.into(),
-                        account.name.clone(),
-                        command,
-                        window,
-                        cx,
-                    );
-                },
-                cx,
-            ));
-        }
-        if let Some(provider) = Provider::parse(&a.provider) {
-            let account = a.clone();
-            let detail = "Sign in with this same account in the browser. A different account creates another sign-in.";
-            controls = controls.child(button(
-                "relink",
-                "Relink",
-                "",
-                enabled,
-                move |v, w, cx| {
-                    v.open_action(
-                        format!("Relink {}", account.label),
-                        detail.into(),
-                        String::new(),
-                        Command::Login(provider),
-                        w,
-                        cx,
-                    )
-                },
-                cx,
-            ));
-        }
-        let check_index = a.index.clone();
-        controls = controls.child(button(
-            "oauth-check",
-            "Check quota / health",
-            "",
-            enabled && a.availability == Availability::Enabled,
-            move |v, _, cx| v.send(Command::CheckAccounts(Some(check_index.clone())), cx),
-            cx,
-        ));
-        let mut content = stack()
-            .gap(px(9.))
-            .child(controls)
-            .when_some(a.checked_at, |d, at| {
-                d.child(label(format!("Checked {}", short_time(at)), 12., MUTED))
-            })
-            .when_some(self.state.checks.get(&a.index), |d, n| {
-                d.child(label(n.clone(), 12., MUTED))
-            });
-        if a.provider == "claude" {
-            let account = a.clone();
-            let detail = "Open claude.ai/settings/usage. Verify the account in the browser before using a reset. Relay sends no credentials to the browser.";
-            content = content.child(button(
-                "usage-page",
-                "Open official Usage page",
-                "",
-                enabled,
-                move |v, w, cx| {
-                    let command = Command::OpenUsage {
-                        index: account.index.clone(),
-                        identity: account.identity.clone(),
-                    };
-                    v.open_action(
-                        format!("Usage page for {}", account.label),
-                        detail.into(),
-                        String::new(),
-                        command,
-                        w,
-                        cx,
-                    )
-                },
-                cx,
-            ));
-        }
-        content
     }
 }

@@ -42,13 +42,12 @@ pub const KNOB: Swatch = Swatch(0xffffff, 0xffffff);
 pub const BRAND: Swatch = Swatch(0x6044d5, 0x7455dc);
 pub const CLAUDE: Swatch = Swatch(0xb84620, 0xff966f);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tone {
     Good,
     Bad,
     Warn,
     Quiet,
-    Brand,
 }
 
 impl Tone {
@@ -58,7 +57,6 @@ impl Tone {
             Tone::Bad => (RED, Swatch(0xfde8ea, 0x4b2635)),
             Tone::Warn => (AMBER, Swatch(0xfff1d9, 0x48351e)),
             Tone::Quiet => (MUTED, Swatch(0xededf3, 0x30313f)),
-            Tone::Brand => (VIOLET, ACCENT_BG),
         }
     }
 }
@@ -114,20 +112,34 @@ pub fn chip(text: impl Into<SharedString>, tone: Tone) -> Div {
 
 pub fn notice(text: impl Into<SharedString>, tone: Tone) -> Div {
     let (fg, bg) = tone.colors();
-    div()
+    row()
         .flex_shrink_0()
         .px(px(14.))
         .py(px(10.))
         .rounded(px(10.))
         .bg(paint(bg))
-        .child(label(text, 13., fg))
+        .child(label(text, 13., fg).flex_1().min_w_0())
 }
 
-pub fn fact(name: &'static str, value: impl IntoElement) -> Div {
-    row()
-        .items_start()
-        .child(label(name, 12., MUTED).w(px(110.)).flex_shrink_0())
-        .child(div().flex_1().min_w_0().child(value))
+pub fn drawer() -> Div {
+    stack()
+        .bg(paint(SOFT))
+        .px(px(18.))
+        .py(px(14.))
+        .gap(px(12.))
+        .border_t_1()
+        .border_color(paint(LINE))
+}
+
+pub fn subcard() -> Div {
+    stack()
+        .bg(paint(SURFACE))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(paint(LINE))
+        .px(px(14.))
+        .py(px(12.))
+        .gap(px(8.))
 }
 
 pub fn glyph(name: &str, color: Swatch) -> Svg {
@@ -154,6 +166,7 @@ pub fn glyph(name: &str, color: Swatch) -> Svg {
         "open" => "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
         "down" => "M6 9l6 6 6-6",
         "up" => "M6 15l6-6 6 6",
+        "key" => "M12 15a4 4 0 1 1-8 0 4 4 0 1 1 8 0M11 12l9-9M17 6l3 3M14 9l2 2",
         _ => "M3 12h4l3-8 4 16 3-8h4",
     };
     svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes()).size(px(17.)).flex_shrink_0().text_color(paint(color))
@@ -167,7 +180,35 @@ pub fn button(
     action: impl Fn(&mut Relay, &mut Window, &mut Context<Relay>) + 'static,
     cx: &Context<Relay>,
 ) -> Stateful<Div> {
+    styled_button(id, title, icon, false, enabled, action, cx)
+}
+
+pub fn danger_button(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    enabled: bool,
+    action: impl Fn(&mut Relay, &mut Window, &mut Context<Relay>) + 'static,
+    cx: &Context<Relay>,
+) -> Stateful<Div> {
+    styled_button(id, title, "", true, enabled, action, cx)
+}
+
+fn styled_button(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    icon: &str,
+    danger: bool,
+    enabled: bool,
+    action: impl Fn(&mut Relay, &mut Window, &mut Context<Relay>) + 'static,
+    cx: &Context<Relay>,
+) -> Stateful<Div> {
     let text = title.into();
+    let (ink, wash, ring) = if danger {
+        let (fg, bg) = Tone::Bad.colors();
+        (fg, bg, fg)
+    } else {
+        (INK, ACCENT_BG, VIOLET)
+    };
     row()
         .id(id)
         .flex_shrink_0()
@@ -190,13 +231,13 @@ pub fn button(
                 },
             ))
         })
-        .when(!text.is_empty(), |d| d.child(bold(text, 13., INK)))
+        .when(!text.is_empty(), |d| d.child(bold(text, 13., ink)))
         .when(!enabled, |d| d.opacity(0.45))
         .when(enabled, |d| {
             d.tab_index(0)
                 .cursor_pointer()
-                .hover(|d| d.bg(paint(ACCENT_BG)))
-                .focus(|d| d.border_color(paint(VIOLET)).bg(paint(ACCENT_BG)))
+                .hover(move |d| d.bg(paint(wash)))
+                .focus(move |d| d.border_color(paint(ring)).bg(paint(wash)))
         })
         .on_click(cx.listener(move |v, _, window, cx| {
             cx.stop_propagation();
