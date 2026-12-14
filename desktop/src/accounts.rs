@@ -238,12 +238,20 @@ impl WeeklyBar {
                             .w(relative(fill)),
                     ),
             )
-            .child(label(self.summary(), 11., MUTED))
+            .child(strip_value(self.summary()))
     }
 }
 
 fn strip_label(text: &'static str) -> Div {
     label(text, 11., MUTED).w(px(34.)).flex_shrink_0()
+}
+
+fn strip_value(text: String) -> Div {
+    row()
+        .min_w(px(74.))
+        .flex_shrink_0()
+        .justify_end()
+        .child(label(text, 11., MUTED).whitespace_nowrap())
 }
 
 fn percent(value: f64) -> String {
@@ -1123,7 +1131,7 @@ impl Relay {
                         div().h(px(6.)).flex_1().rounded(px(1.)).bg(paint(tint))
                     })),
             )
-            .child(label(rate, 11., MUTED))
+            .child(strip_value(rate))
     }
 
     fn request_detail(&self, index: &str, cx: &Context<Self>) -> Div {
