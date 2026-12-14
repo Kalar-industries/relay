@@ -22,7 +22,7 @@ The build signs the app locally. This preview has no notarized installer. The ap
 3. In **Settings**, select **Copy URL** and set your client's base URL. The default is `http://127.0.0.1:18327/v1`. Select **Copy client key** and paste the key into your client's secret settings.
 4. Select a model in your client. For the available IDs, use the authenticated `GET /v1/models` endpoint.
 
-Closing the window leaves the proxy running. Use the menu bar icon to reopen Relay. Press Command-Q to stop the proxy and quit.
+When you close or hide the window, Relay leaves the Dock and the proxy keeps running. Click the menu bar icon to restore the window and Dock icon. To stop the proxy and quit, press Command-Q in Relay or right-click the menu bar icon and select **Quit Relay**.
 
 ## Manage accounts and models
 

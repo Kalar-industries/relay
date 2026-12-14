@@ -8,11 +8,14 @@ mod worker;
 
 use std::collections::HashSet;
 use std::process::Stdio;
-use std::sync::mpsc::Sender;
+use std::sync::{Arc, mpsc::Sender};
 use std::time::Duration;
 
 use gpui::{prelude::*, *};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, menu::MenuEvent};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tray_icon::{
+    Icon, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent, menu::MenuEvent,
+};
 
 use editor::{Confirm, Editor};
 use field::{FieldId, TextField};
@@ -574,23 +577,100 @@ impl Render for Relay {
     }
 }
 
-fn tray() -> Option<TrayIcon> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WindowCommand {
+    Show,
+    Hide(ActivationPolicy),
+    Quit,
+}
+
+impl WindowCommand {
+    fn close(mode: &Mode, has_tray: bool) -> Self {
+        match mode {
+            Mode::Demo => Self::Quit,
+            Mode::Real { .. } if has_tray => Self::Hide(ActivationPolicy::Accessory),
+            Mode::Real { .. } => Self::Hide(ActivationPolicy::Regular),
+        }
+    }
+
+    fn tray_click(event: TrayIconEvent) -> Option<Self> {
+        match event {
+            TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } => Some(Self::Show),
+            _ => None,
+        }
+    }
+
+    fn apply(self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Show => {
+                cx.set_activation_policy(ActivationPolicy::Regular);
+                #[cfg(target_os = "macos")]
+                {
+                    let main_thread = objc2::MainThreadMarker::new()
+                        .expect("GPUI window commands run on the main thread");
+                    let app = objc2_app_kit::NSApp(main_thread);
+                    if app.isHidden() {
+                        app.unhideWithoutActivation();
+                    }
+                    if let Some(main) = app
+                        .windows()
+                        .iter()
+                        .find(|w| w.isMiniaturized() && w.canBecomeMainWindow())
+                    {
+                        main.deminiaturize(None);
+                    }
+                }
+                cx.activate(true);
+                window.activate_window();
+            }
+            Self::Hide(policy) => {
+                cx.hide();
+                cx.set_activation_policy(policy);
+            }
+            Self::Quit => cx.quit(),
+        }
+    }
+}
+
+fn tray(commands: UnboundedSender<WindowCommand>) -> Option<TrayIcon> {
     use tray_icon::menu::{Menu, MenuItem};
     let menu = Menu::new();
     for (id, title) in [("show", "Show Relay"), ("quit", "Quit Relay")] {
         menu.append(&MenuItem::with_id(id, title, true, None))
             .ok()?;
     }
-    let mut pixels = vec![0; 36 * 36 * 4];
-    for (x, h) in [(3, 16), (15, 32), (27, 22)] {
+    let click = commands.clone();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if let Some(command) = WindowCommand::tray_click(event) {
+            let _ = click.send(command);
+        }
+    }));
+    MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+        let command = match event.id.as_ref() {
+            "show" => WindowCommand::Show,
+            "quit" => WindowCommand::Quit,
+            _ => return,
+        };
+        let _ = commands.send(command);
+    })));
+
+    const SIDE: usize = 44;
+    let mut pixels = vec![0; SIDE * SIDE * 4];
+    for (x, h) in [(7, 16), (19, 32), (31, 22)] {
         for i in x..x + 6 {
-            for y in (36 - h) / 2..(36 + h) / 2 {
-                pixels[4 * (36 * y + i) + 3] = 255;
+            for y in (SIDE - h) / 2..(SIDE + h) / 2 {
+                pixels[4 * (SIDE * y + i) + 3] = 255;
             }
         }
     }
+    let icon = Icon::from_rgba_with_scale(pixels, SIDE as u32, SIDE as u32, 2.0).ok()?;
     TrayIconBuilder::new()
-        .with_icon_templated(Icon::from_rgba(pixels, 36, 36).ok()?)
+        .with_icon_templated(icon)
+        .with_menu_on_left_click(false)
         .with_menu(Box::new(menu))
         .build()
         .ok()
@@ -600,7 +680,11 @@ fn main() {
     let mode = Mode::from_args(std::env::args_os());
     let demo = mode == Mode::Demo;
     let app = gpui_platform::application();
-    app.on_reopen(|cx| cx.activate(true));
+    let (commands, mut events) = unbounded_channel();
+    let reopen = commands.clone();
+    app.on_reopen(move |_| {
+        let _ = reopen.send(WindowCommand::Show);
+    });
     app.run(move |cx| {
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -613,8 +697,16 @@ fn main() {
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrev, None),
         ]);
+        if !demo {
+            cx.bind_keys([KeyBinding::new("cmd-h", Hide, None)]);
+        }
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_action(move |_: &Hide, cx| if demo { cx.quit() } else { cx.hide() });
+        let tray = if demo { None } else { tray(commands.clone()) };
+        let close = WindowCommand::close(&mode, tray.is_some());
+        let hide = commands.clone();
+        cx.on_action(move |_: &Hide, _| {
+            let _ = hide.send(close);
+        });
         let name = if demo { "Relay Demo" } else { "Relay" };
         cx.set_menus([
             Menu::new(name).items([
@@ -641,6 +733,7 @@ fn main() {
         })
         .detach();
         let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
+        let _ = commands.send(WindowCommand::Show);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -653,14 +746,19 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                window.on_window_should_close(cx, move |_, cx| {
-                    if demo {
-                        cx.quit();
-                    } else {
-                        cx.hide();
-                    }
+                window.on_window_should_close(cx, move |_, _| {
+                    let _ = commands.send(close);
                     false
                 });
+                window
+                    .spawn(cx, async move |cx| {
+                        while let Some(command) = events.recv().await {
+                            if cx.update(|window, cx| command.apply(window, cx)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     focus.focus(window, cx);
@@ -682,13 +780,6 @@ fn main() {
                                     while let Ok(s) = rx.try_recv() {
                                         v.receive(s);
                                         cx.notify();
-                                    }
-                                    while let Ok(event) = MenuEvent::receiver().try_recv() {
-                                        match event.id.as_ref() {
-                                            "show" => cx.activate(true),
-                                            "quit" => cx.quit(),
-                                            _ => {}
-                                        }
                                     }
                                 })
                                 .is_err()
@@ -716,12 +807,51 @@ fn main() {
                         editor: None,
                         confirm: None,
                         next_request: 0,
-                        _tray: if demo { None } else { tray() },
+                        _tray: tray,
                     }
                 })
             },
         )
         .detach_and_log_err(cx);
-        cx.activate(true)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActivationPolicy, Mode, TrayIconEvent, WindowCommand};
+    use tray_icon::{MouseButton, MouseButtonState::*};
+
+    #[test]
+    fn close_keeps_a_way_back_to_relay() {
+        let real = Mode::Real { start_proxy: true };
+        assert_eq!(
+            WindowCommand::close(&real, true),
+            WindowCommand::Hide(ActivationPolicy::Accessory)
+        );
+        assert_eq!(
+            WindowCommand::close(&real, false),
+            WindowCommand::Hide(ActivationPolicy::Regular)
+        );
+        assert_eq!(
+            WindowCommand::close(&Mode::Demo, false),
+            WindowCommand::Quit
+        );
+    }
+
+    #[test]
+    fn only_primary_button_release_requests_show() {
+        let click = |button, button_state| {
+            WindowCommand::tray_click(TrayIconEvent::Click {
+                id: tray_icon::TrayIconId::new("relay"),
+                position: Default::default(),
+                rect: Default::default(),
+                button,
+                button_state,
+            })
+        };
+        assert_eq!(click(MouseButton::Left, Down), None);
+        assert_eq!(click(MouseButton::Left, Up), Some(WindowCommand::Show));
+        assert_eq!(click(MouseButton::Right, Down), None);
+        assert_eq!(click(MouseButton::Right, Up), None);
+    }
 }
