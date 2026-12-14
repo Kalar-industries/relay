@@ -35,15 +35,16 @@ type featureAPI struct {
 }
 
 type accountInput struct {
-	Index    string `json:"auth_index"`
-	Identity string `json:"identity"`
-	Action   string `json:"action"`
-	Label    string `json:"label"`
-	Disabled bool   `json:"disabled"`
-	Confirm  string `json:"confirm"`
-	Model    string `json:"model"`
-	Enabled  *bool  `json:"enabled"`
-	Credit   string `json:"credit"`
+	Index    string   `json:"auth_index"`
+	Identity string   `json:"identity"`
+	Action   string   `json:"action"`
+	Label    string   `json:"label"`
+	Disabled bool     `json:"disabled"`
+	Confirm  string   `json:"confirm"`
+	Model    string   `json:"model"`
+	Enabled  *bool    `json:"enabled"`
+	Credit   string   `json:"credit"`
+	Models   []string `json:"models"`
 }
 
 func installFeatures(engine *gin.Engine, snap *snapshot, manager *auth.Manager, history *requestHistory) {
@@ -338,13 +339,17 @@ func (f *featureAPI) account(c *gin.Context) {
 	var method, path string
 	var body any
 	switch in.Action {
-	case "model":
-		if !exactModel(in.Model) || in.Enabled == nil || in.Label != "" || in.Confirm != "" || in.Disabled || in.Credit != "" {
+	case "model", "models":
+		targets := []string{in.Model}
+		if in.Action == "models" {
+			targets = in.Models
+		}
+		if in.Action == "model" && in.Models != nil || in.Action == "models" && in.Model != "" || !exactModels(targets) || in.Enabled == nil || in.Label != "" || in.Confirm != "" || in.Disabled || in.Credit != "" {
 			c.AbortWithStatus(400)
 			return
 		}
 		method, path = "PATCH", "/v0/management/auth-files/fields"
-		body, ok = f.changeModel(a, in)
+		body, ok = f.changeModels(a, in, targets)
 		if !ok {
 			c.AbortWithStatus(409)
 			return

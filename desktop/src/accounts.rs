@@ -41,6 +41,42 @@ enum ModelAction {
     Api(Edit),
 }
 
+impl ModelAction {
+    fn new(entry: &Entry, key: Option<&String>, models: Vec<String>, enabled: bool) -> Self {
+        match entry {
+            Entry::OAuth(a) => Self::OAuth(Command::SetModels {
+                index: a.index.clone(),
+                identity: a.identity.clone(),
+                models,
+                enabled,
+            }),
+            Entry::Api(g) => Self::Api(Edit::SetModels {
+                group: g.id.clone(),
+                key: key.cloned(),
+                models,
+                enabled,
+            }),
+        }
+    }
+
+    fn run(&self, v: &mut Relay, revision: u64, cx: &mut Context<Relay>) {
+        match self {
+            Self::OAuth(command) => v.send(command.clone(), cx),
+            Self::Api(edit) => {
+                v.send_edit(edit.clone(), revision, cx);
+            }
+        }
+    }
+}
+
+fn switch_targets(models: &[ModelAccess], enabled: bool) -> Vec<String> {
+    models
+        .iter()
+        .filter(|m| m.enabled != enabled)
+        .map(|m| m.id.clone())
+        .collect()
+}
+
 pub enum Entry<'a> {
     OAuth(&'a Account),
     Api(&'a ProviderGroup),
@@ -304,32 +340,31 @@ fn reset_badge(state: Option<&ResetState>) -> (String, Tone) {
 
 enum Models {
     Unavailable(&'static str),
-    Sets {
-        hint: Option<&'static str>,
-        sets: Vec<ModelSet>,
-    },
+    Sets(Vec<ModelSet>),
+}
+
+enum Heading {
+    Title(String),
+    Hint(&'static str),
 }
 
 struct ModelSet {
     key: Option<String>,
-    title: Option<String>,
+    heading: Option<Heading>,
     access: Result<Vec<ModelAccess>, &'static str>,
 }
 
 impl Models {
     fn single(hint: &'static str, models: Vec<ModelAccess>) -> Self {
-        Self::Sets {
-            hint: Some(hint),
-            sets: vec![ModelSet {
-                key: None,
-                title: None,
-                access: Ok(models),
-            }],
-        }
+        Self::Sets(vec![ModelSet {
+            key: None,
+            heading: Some(Heading::Hint(hint)),
+            access: Ok(models),
+        }])
     }
 
     fn summary(&self) -> Option<(String, Tone)> {
-        let Self::Sets { sets, .. } = self else {
+        let Self::Sets(sets) = self else {
             return None;
         };
         let (on, total) = sets
@@ -856,15 +891,14 @@ impl Relay {
             Entry::Api(g) if !g.disabled_models.is_empty() => Models::Unavailable(
                 "Provider switches control this group. Review the configuration.",
             ),
-            Entry::Api(g) => Models::Sets {
-                hint: None,
-                sets: g
-                    .keys
+            Entry::Api(g) => Models::Sets(
+                g.keys
                     .iter()
                     .enumerate()
                     .map(|(i, k)| ModelSet {
                         key: Some(k.id.clone()),
-                        title: (g.keys.len() > 1).then(|| format!("Key {} · {}", i + 1, k.masked)),
+                        heading: (g.keys.len() > 1)
+                            .then(|| Heading::Title(format!("Key {} · {}", i + 1, k.masked))),
                         access: if k.all_excluded {
                             Err("All models excluded for this key.")
                         } else {
@@ -877,7 +911,7 @@ impl Relay {
                         },
                     })
                     .collect(),
-            },
+            ),
         }
     }
 
@@ -911,7 +945,7 @@ impl Relay {
             .border_color(paint(LINE));
         let body = match models {
             Models::Unavailable(text) => body.child(label(text, 12., MUTED)),
-            Models::Sets { hint, sets } => body
+            Models::Sets(sets) => body
                 .when(self.state.running && matches!(entry, Entry::Api(_)), |d| {
                     d.child(
                         row()
@@ -921,21 +955,67 @@ impl Relay {
                             .child(settings_link("model-settings", cx)),
                     )
                 })
-                .when_some(hint, |d, hint| d.child(label(hint, 12., MUTED)))
                 .children(sets.into_iter().enumerate().map(|(i, set)| {
-                    let models = stack()
-                        .gap(px(6.))
-                        .when_some(set.title, |d, title| d.child(bold(title, 12., INK)));
+                    let heading = set.heading.map(|h| match h {
+                        Heading::Title(title) => bold(title, 12., INK),
+                        Heading::Hint(hint) => label(hint, 12., MUTED),
+                    });
+                    let models = stack().id(("key-models", i)).gap(px(6.));
                     match set.access {
-                        Err(note) => models.child(label(note, 12., MUTED)),
-                        Ok(list) => models.child(
-                            self.model_rows(entry, set.key.as_ref(), &list, cx)
-                                .id(("key-models", i)),
-                        ),
+                        Ok(list) if !list.is_empty() => models
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .child(div().flex_1().min_w_0().children(heading))
+                                    .children([true, false].map(|enabled| {
+                                        self.bulk_button(entry, set.key.as_ref(), &list, enabled, cx)
+                                    })),
+                            )
+                            .child(self.model_rows(entry, set.key.as_ref(), &list, cx)),
+                        Ok(_) => models.children(heading).child(label(
+                            "No models available. Start the proxy to load the catalog or check the configuration.",
+                            12.,
+                            MUTED,
+                        )),
+                        Err(note) => models.children(heading).child(label(note, 12., MUTED)),
                     }
                 })),
         };
         card.child(body)
+    }
+
+    fn models_ready(&self, entry: &Entry) -> bool {
+        match entry {
+            Entry::OAuth(_) => !self.state.busy,
+            Entry::Api(_) => self.can_edit(),
+        }
+    }
+
+    fn bulk_button(
+        &self,
+        entry: &Entry,
+        key: Option<&String>,
+        models: &[ModelAccess],
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let targets = switch_targets(models, enabled);
+        let ready = self.models_ready(entry) && !targets.is_empty();
+        let action = ModelAction::new(entry, key, targets, enabled);
+        let revision = self.state.revision;
+        let (id, title) = if enabled {
+            ("enable-all", "Enable all")
+        } else {
+            ("disable-all", "Disable all")
+        };
+        button(
+            id,
+            title,
+            "",
+            ready,
+            move |v, _, cx| action.run(v, revision, cx),
+            cx,
+        )
     }
 
     fn model_rows(
@@ -945,49 +1025,19 @@ impl Relay {
         models: &[ModelAccess],
         cx: &Context<Self>,
     ) -> Div {
-        if models.is_empty() {
-            return label(
-                "No models available. Start the proxy to load the catalog or check the configuration.",
-                12.,
-                MUTED,
-            );
-        }
         let revision = self.state.revision;
+        let ready = self.models_ready(entry);
         stack()
             .gap(px(4.))
             .children(models.iter().enumerate().map(|(i, m)| {
-                let model = m.id.clone();
-                let enabled = !m.enabled;
-                let ready = match entry {
-                    Entry::OAuth(_) => !self.state.busy,
-                    Entry::Api(_) => self.can_edit(),
-                };
-                let action = match entry {
-                    Entry::OAuth(a) => ModelAction::OAuth(Command::SetModel {
-                        index: a.index.clone(),
-                        identity: a.identity.clone(),
-                        model,
-                        enabled,
-                    }),
-                    Entry::Api(g) => ModelAction::Api(Edit::ToggleModel {
-                        group: g.id.clone(),
-                        key: key.cloned(),
-                        model,
-                        enabled,
-                    }),
-                };
+                let action = ModelAction::new(entry, key, vec![m.id.clone()], !m.enabled);
                 row()
                     .child(label(m.id.clone(), 13., INK).flex_1().min_w_0().truncate())
                     .child(toggle_switch(
                         ("model", i),
                         m.enabled,
                         ready,
-                        move |v, _, cx| match &action {
-                            ModelAction::OAuth(command) => v.send(command.clone(), cx),
-                            ModelAction::Api(edit) => {
-                                v.send_edit(edit.clone(), revision, cx);
-                            }
-                        },
+                        move |v, _, cx| action.run(v, revision, cx),
                         cx,
                     ))
             }))
@@ -1108,26 +1158,16 @@ impl Relay {
             .child(chip(badge, tone))
             .child(div().flex_1())
             .when(a.provider == "claude", |d| {
-                let account = a.clone();
-                let detail = "Open claude.ai/settings/usage. Verify the account in the browser before using a reset. Relay sends no credentials to the browser.";
+                let command = Command::OpenUsage {
+                    index: a.index.clone(),
+                    identity: a.identity.clone(),
+                };
                 d.child(button(
                     "usage-page",
                     "Usage page",
                     "open",
                     ready,
-                    move |v, w, cx| {
-                        v.open_action(
-                            format!("Usage page for {}", account.label),
-                            detail.into(),
-                            String::new(),
-                            Command::OpenUsage {
-                                index: account.index.clone(),
-                                identity: account.identity.clone(),
-                            },
-                            w,
-                            cx,
-                        )
-                    },
+                    move |v, _, cx| v.send(command.clone(), cx),
                     cx,
                 ))
             });
@@ -1512,7 +1552,7 @@ impl Relay {
 mod tests {
     use super::{
         Entry, Filter, ModelSet, Models, QuotaBarState, Requests, ResetState, Snapshot,
-        UsageBarRow, Utc, credit_meta, reset_badge,
+        UsageBarRow, Utc, credit_meta, reset_badge, switch_targets,
     };
     use crate::ui::{AMBER, RED, Tone, VIOLET};
     use crate::worker::{Account, Availability, Credit, ModelAccess};
@@ -1874,28 +1914,43 @@ mod tests {
         };
         let set = |access| ModelSet {
             key: None,
-            title: None,
+            heading: None,
             access,
         };
-        let models = Models::Sets {
-            hint: None,
-            sets: vec![
-                set(access(&[true, true])),
-                set(Err("All models excluded for this key.")),
-                set(access(&[true])),
-            ],
-        };
+        let models = Models::Sets(vec![
+            set(access(&[true, true])),
+            set(Err("All models excluded for this key.")),
+            set(access(&[true])),
+        ]);
         assert_eq!(models.summary(), Some(("3/3 enabled".into(), Tone::Quiet)));
-        let models = Models::Sets {
-            hint: None,
-            sets: vec![set(access(&[true, false, false]))],
-        };
+        let models = Models::Sets(vec![set(access(&[true, false, false]))]);
         assert_eq!(models.summary(), Some(("1/3 enabled".into(), Tone::Warn)));
-        let empty = Models::Sets {
-            hint: None,
-            sets: vec![set(access(&[]))],
-        };
+        let empty = Models::Sets(vec![set(access(&[]))]);
         assert_eq!(empty.summary(), None);
         assert_eq!(Models::Unavailable("Refresh").summary(), None);
+    }
+
+    #[test]
+    fn bulk_switches_target_only_models_that_would_change() {
+        let access = |enabled: &[bool]| -> Vec<ModelAccess> {
+            enabled
+                .iter()
+                .enumerate()
+                .map(|(i, &enabled)| ModelAccess {
+                    id: format!("m{i}"),
+                    enabled,
+                })
+                .collect()
+        };
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let all_on = access(&[true, true]);
+        assert!(switch_targets(&all_on, true).is_empty());
+        assert_eq!(switch_targets(&all_on, false), ids(&["m0", "m1"]));
+        let mixed = access(&[true, false, true, false]);
+        assert_eq!(switch_targets(&mixed, true), ids(&["m1", "m3"]));
+        assert_eq!(switch_targets(&mixed, false), ids(&["m0", "m2"]));
+        let all_off = access(&[false, false]);
+        assert_eq!(switch_targets(&all_off, true), ids(&["m0", "m1"]));
+        assert!(switch_targets(&all_off, false).is_empty());
     }
 }

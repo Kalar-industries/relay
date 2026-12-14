@@ -576,10 +576,10 @@ pub struct GroupDraft {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
-    ToggleModel {
+    SetModels {
         key: Option<String>,
         group: String,
-        model: String,
+        models: Vec<String>,
         enabled: bool,
     },
     SaveGroup {

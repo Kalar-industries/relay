@@ -63,10 +63,10 @@ pub enum Command {
         identity: String,
     },
     CheckAccounts(Option<String>),
-    SetModel {
+    SetModels {
         index: String,
         identity: String,
-        model: String,
+        models: Vec<String>,
         enabled: bool,
     },
     AccountAction {
@@ -431,23 +431,20 @@ impl Worker {
                 self.check_accounts(only).await;
                 self.check_pending.store(false, Ordering::SeqCst);
             }
-            Command::SetModel {
+            Command::SetModels {
                 index,
                 identity,
-                model,
+                models,
                 enabled,
             } => {
-                let valid = self.snapshot.bound(&index).is_some_and(|a| {
-                    !a.disabled
-                        && a.identity == identity
-                        && a.model_access
-                            .iter()
-                            .any(|m| m.id == model && m.enabled != enabled)
-                });
-                if !valid {
+                if !self
+                    .snapshot
+                    .bound(&index)
+                    .is_some_and(|a| a.can_switch(&identity, &models, enabled))
+                {
                     return self.report("Account changed. Refresh and try again.", true);
                 }
-                self.account_action(json!({"auth_index":index,"identity":identity,"action":"model","model":model,"enabled":enabled})).await
+                self.account_action(json!({"auth_index":index,"identity":identity,"action":"models","models":models,"enabled":enabled})).await
             }
             Command::AccountAction {
                 index,
@@ -1500,10 +1497,10 @@ mod tests {
                 id: "target".into(),
                 enabled: !enable
             }));
-            let switch = Edit::ToggleModel {
+            let switch = Edit::SetModels {
                 group: group.id.clone(),
                 key: Some(key.id.clone()),
-                model: "target".into(),
+                models: vec!["target".into()],
                 enabled: enable,
             };
             commands.send(edit(&state, 1, switch)).unwrap();
@@ -1530,6 +1527,73 @@ mod tests {
             assert!(!state.known_models[&state.providers[1].keys[0].id].is_empty());
         }
         assert_eq!(config(&paths), doc);
+        drop(commands);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs RELAY_LAUNCHER pointing at a built cpa-launcher"]
+    fn real_launcher_switches_all_sign_in_models_in_one_save() {
+        let root = temp_root("bulk-models");
+        let paths = temp_paths(&root, real_launcher());
+        files::prepare(&paths).unwrap();
+        let account = paths.auth().join("a.json");
+        std::fs::write(&account, r#"{"type":"claude","prefix":"a"}"#).unwrap();
+        std::fs::set_permissions(&account, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (commands, snapshots, handle) =
+            spawn_with(Ok(paths.clone()), root.join("no-clipboard"));
+        settled(&snapshots, "initial");
+        commands.send(Command::Start).unwrap();
+        let access = |s: &Snapshot| {
+            let a = s.accounts.iter().find(|a| a.name == "a.json")?;
+            let models = &s.bound(&a.index)?.model_access;
+            (!models.is_empty()).then(|| (a.index.clone(), a.identity.clone(), models.clone()))
+        };
+        let live = until(&snapshots, "model access", |s| {
+            !s.busy && access(s).is_some()
+        });
+        let (index, identity, models) = access(&live).unwrap();
+        assert!(
+            models.len() > 1 && models.iter().all(|m| m.enabled),
+            "{models:?}"
+        );
+        let all: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+        for enabled in [false, true] {
+            commands
+                .send(Command::SetModels {
+                    index: index.clone(),
+                    identity: identity.clone(),
+                    models: all.clone(),
+                    enabled,
+                })
+                .unwrap();
+            let saved = settled(&snapshots, "bulk switch");
+            assert!(!saved.error, "{}", saved.message);
+            until(&snapshots, "bulk access", |s| {
+                access(s).is_some_and(|(_, _, m)| {
+                    m.len() == all.len() && m.iter().all(|m| m.enabled == enabled)
+                })
+            });
+            let disk: Value = serde_json::from_slice(&std::fs::read(&account).unwrap()).unwrap();
+            let off = disk["relay_model_switches"]["off"].as_array();
+            if enabled {
+                assert!(
+                    disk.get("relay_model_switches").is_none_or(Value::is_null),
+                    "{disk}"
+                );
+                assert!(
+                    disk.get("excluded_models")
+                        .is_none_or(|v| v.is_null() || v == &json!([])),
+                    "{disk}"
+                );
+            } else {
+                assert_eq!(off.map(Vec::len), Some(all.len()), "{disk}");
+            }
+            assert_eq!(disk["prefix"], "a");
+        }
+        commands.send(Command::Stop).unwrap();
+        settled(&snapshots, "stop");
         drop(commands);
         handle.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
@@ -1759,7 +1823,7 @@ mod tests {
         let stopped = settled(&snapshots, "stop to toggle");
         let off = apply(
             &stopped,
-            Edit::ToggleModel {
+            Edit::SetModels {
                 key: None,
                 group: stopped
                     .providers
@@ -1768,7 +1832,7 @@ mod tests {
                     .unwrap()
                     .id
                     .clone(),
-                model: "llama3.1:8b".into(),
+                models: vec!["llama3.1:8b".into()],
                 enabled: false,
             },
         );
@@ -1782,7 +1846,7 @@ mod tests {
         let stopped = settled(&snapshots, "stop to undo");
         apply(
             &stopped,
-            Edit::ToggleModel {
+            Edit::SetModels {
                 key: None,
                 group: off
                     .providers
@@ -1791,7 +1855,7 @@ mod tests {
                     .unwrap()
                     .id
                     .clone(),
-                model: "llama3.1:8b".into(),
+                models: vec!["llama3.1:8b".into()],
                 enabled: true,
             },
         );

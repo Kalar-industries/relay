@@ -20,83 +20,28 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
         return Err(INVALID.into());
     }
     let summary = match edit {
-        Edit::ToggleModel {
+        Edit::SetModels {
             key,
             group,
-            model,
+            models,
             enabled,
         } => {
-            let model = plain_text(model, MAX_MODEL, "Model")?;
-            if model.is_empty() || model.contains(char::is_whitespace) || model.contains('*') {
-                return Err("Use one exact model name".into());
-            }
-            let slot = catalog.group(group)?;
-            let current = providers::group_at(doc, slot).ok_or(INVALID)?;
-            if providers::disabled_reason(slot, current).is_some() {
-                return Err("Enable this provider first".into());
-            }
-            if let Some(key) = key {
-                let (selected, _) = catalog
-                    .key(key)
-                    .filter(|(k, _)| k.group == slot && slot.kind == Kind::Claude)
-                    .ok_or(INVALID)?;
-                if current["relay-disabled-models"]
-                    .as_object()
-                    .is_some_and(|m| !m.is_empty())
-                {
-                    return Err("This group has a provider rule. Review the configuration.".into());
-                }
-                let key = &current["keys"][selected.index];
-                let access = providers::KeyModels::read(current, key);
-                if access.exclusions.iter().any(|p| p.trim() == "*")
-                    || (!access.configured.is_empty()
-                        && !access
-                            .choices(&[])
-                            .iter()
-                            .any(|m| m.id == model && m.enabled != *enabled))
-                {
-                    return Err("Model unavailable for this key".into());
-                }
-                let routes = access
-                    .configured
+            if models.is_empty()
+                || models
                     .iter()
-                    .filter(|m| m.name == model)
-                    .map(|m| Value::String(m.route().to_owned()))
-                    .collect::<Vec<_>>();
-                if access.configured.iter().any(|m| {
-                    m.name != model
-                        && (m.route().eq_ignore_ascii_case(&model)
-                            || routes.iter().any(|id| {
-                                id.as_str()
-                                    .is_some_and(|id| id.eq_ignore_ascii_case(m.route()))
-                            }))
-                }) {
-                    return Err("Another model uses the same alias.".into());
-                }
-                let inherited = current["excluded-models"]
-                    .as_array()
-                    .map_or(&[][..], Vec::as_slice);
-                let fields = group_mut(&mut next, slot)?["keys"][selected.index]
-                    .as_object_mut()
-                    .ok_or(INVALID)?;
-                toggle_model(fields, &model, *enabled, false, Some((inherited, &routes)))?;
-            } else {
-                if slot.kind != Kind::OpenAiCompatible {
-                    return Err("Select one Claude key".into());
-                }
-                if !enabled
-                    && !providers::aliases_in(current.get("models"))
-                        .iter()
-                        .any(|m| m.name == model)
-                {
-                    return Err("Model unavailable for this provider".into());
-                }
-                toggle_model(group_mut(&mut next, slot)?, &model, *enabled, true, None)?;
+                    .enumerate()
+                    .any(|(i, m)| models[..i].contains(m))
+            {
+                return Err("Select each model once".into());
             }
-            format!(
-                "Model {model} {}. Use the switch again to undo.",
-                if *enabled { "enabled" } else { "disabled" }
-            )
+            for model in models {
+                set_model(catalog, &mut next, group, key.as_ref(), model, *enabled)?;
+            }
+            let state = if *enabled { "enabled" } else { "disabled" };
+            match &models[..] {
+                [model] => format!("Model {model} {state}. Use the switch again to undo."),
+                _ => format!("{} models {state}.", models.len()),
+            }
         }
         Edit::SaveGroup { group: None, draft } => add_group(&mut next, draft)?,
         Edit::SaveGroup {
@@ -109,7 +54,7 @@ pub fn apply(catalog: &Catalog, doc: &Value, edit: &Edit) -> Result<(Value, Stri
         }
         Edit::Delete { group, confirm } => delete_group(&mut next, catalog.group(group)?, confirm)?,
     };
-    if !matches!(edit, Edit::EnableExcluded { .. } | Edit::ToggleModel { .. }) {
+    if !matches!(edit, Edit::EnableExcluded { .. } | Edit::SetModels { .. }) {
         prune(&mut next);
     }
     providers::check_sections(&next)?;
@@ -444,6 +389,83 @@ fn merged_exclusions(base: &[Value], parked: &Map<String, Value>) -> Result<Vec<
     Ok(result)
 }
 
+fn set_model(
+    catalog: &Catalog,
+    next: &mut Value,
+    group: &str,
+    key: Option<&String>,
+    model: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let model = plain_text(model, MAX_MODEL, "Model")?;
+    if model.is_empty() || model.contains(char::is_whitespace) || model.contains('*') {
+        return Err("Use one exact model name".into());
+    }
+    let slot = catalog.group(group)?;
+    let current = providers::group_at(next, slot).ok_or(INVALID)?.clone();
+    if providers::disabled_reason(slot, &current).is_some() {
+        return Err("Enable this provider first".into());
+    }
+    if let Some(key) = key {
+        let (selected, _) = catalog
+            .key(key)
+            .filter(|(k, _)| k.group == slot && slot.kind == Kind::Claude)
+            .ok_or(INVALID)?;
+        if current["relay-disabled-models"]
+            .as_object()
+            .is_some_and(|m| !m.is_empty())
+        {
+            return Err("This group has a provider rule. Review the configuration.".into());
+        }
+        let key = &current["keys"][selected.index];
+        let access = providers::KeyModels::read(&current, key);
+        if access.exclusions.iter().any(|p| p.trim() == "*")
+            || (!access.configured.is_empty()
+                && !access
+                    .choices(&[])
+                    .iter()
+                    .any(|m| m.id == model && m.enabled != enabled))
+        {
+            return Err("Model unavailable for this key".into());
+        }
+        let routes = access
+            .configured
+            .iter()
+            .filter(|m| m.name == model)
+            .map(|m| Value::String(m.route().to_owned()))
+            .collect::<Vec<_>>();
+        if access.configured.iter().any(|m| {
+            m.name != model
+                && (m.route().eq_ignore_ascii_case(&model)
+                    || routes.iter().any(|id| {
+                        id.as_str()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(m.route()))
+                    }))
+        }) {
+            return Err("Another model uses the same alias.".into());
+        }
+        let inherited = current["excluded-models"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let fields = group_mut(next, slot)?["keys"][selected.index]
+            .as_object_mut()
+            .ok_or(INVALID)?;
+        toggle_model(fields, &model, enabled, false, Some((inherited, &routes)))
+    } else {
+        if slot.kind != Kind::OpenAiCompatible {
+            return Err("Select one Claude key".into());
+        }
+        if !enabled
+            && !providers::aliases_in(current.get("models"))
+                .iter()
+                .any(|m| m.name == model)
+        {
+            return Err("Model unavailable for this provider".into());
+        }
+        toggle_model(group_mut(next, slot)?, &model, enabled, true, None)
+    }
+}
+
 fn toggle_model(
     fields: &mut Map<String, Value>,
     model: &str,
@@ -627,10 +649,10 @@ mod tests {
         let group = &mut doc[API_KEYS]["openai-compatibility"][0];
         group["disabled"] = json!(false);
         group["models"] = json!([{"name":"one","alias":"a","extra":42},{"name":"two","alias":"b"},{"name":"one","alias":"c"}]);
-        let switch = |catalog: &Catalog, key: Option<String>, enabled| Edit::ToggleModel {
+        let switch = |catalog: &Catalog, key: Option<String>, enabled| Edit::SetModels {
             group: catalog.providers()[1].id.clone(),
             key,
-            model: "one".into(),
+            models: vec!["one".into()],
             enabled,
         };
         let catalog = loaded(&doc);
@@ -644,6 +666,83 @@ mod tests {
         let catalog = loaded(&off);
         let (on, _) = apply(&catalog, &off, &switch(&catalog, None, true)).unwrap();
         assert_eq!(on, doc);
+    }
+
+    fn set_models(group: &str, key: Option<&String>, models: &[&str], enabled: bool) -> Edit {
+        Edit::SetModels {
+            group: group.into(),
+            key: key.cloned(),
+            models: models.iter().map(|m| m.to_string()).collect(),
+            enabled,
+        }
+    }
+
+    #[test]
+    fn bulk_switches_round_trip_a_claude_key_and_reject_partial_alias_conflicts() {
+        let mut doc = fixture();
+        let group = &mut doc[API_KEYS]["claude"][0];
+        group["models"] = json!([{"name":"one","alias":"a"},{"name":"two","alias":"b"}]);
+        group["keys"][0].as_object_mut().unwrap().remove("models");
+        let key_switch = |doc: &Value, models: &[&str], enabled| {
+            let catalog = loaded(doc);
+            let (groups, keys) = ids(&catalog);
+            apply(
+                &catalog,
+                doc,
+                &set_models(&groups[0], Some(&keys[0][0]), models, enabled),
+            )
+        };
+        let all = ["one", "two"];
+        let (off, summary) = key_switch(&doc, &all, false).unwrap();
+        assert_eq!(summary, "2 models disabled.");
+        assert_eq!(
+            off[API_KEYS]["claude"][0]["keys"][1],
+            doc[API_KEYS]["claude"][0]["keys"][1]
+        );
+        let after = loaded(&off).providers()[0].keys[0].access.choices(&[]);
+        assert!(after.iter().all(|m| !m.enabled), "{after:?}");
+        assert_eq!(key_switch(&off, &all, true).unwrap().0, doc);
+        assert!(key_switch(&off, &[], true).is_err());
+        assert!(key_switch(&off, &["one", "one"], true).is_err());
+
+        doc[API_KEYS]["claude"][0]["models"] =
+            json!([{"name":"one","alias":"a"},{"name":"two","alias":"one"}]);
+        assert!(key_switch(&doc, &["two"], false).is_ok());
+        assert_eq!(
+            key_switch(&doc, &["two", "one"], false),
+            Err("Another model uses the same alias.".into())
+        );
+    }
+
+    #[test]
+    fn bulk_switches_round_trip_a_shared_group_and_reject_partial_alias_conflicts() {
+        let mut doc = fixture();
+        let group = &mut doc[API_KEYS]["openai-compatibility"][0];
+        group["disabled"] = json!(false);
+        group["models"] = json!([{"name":"one","alias":"a"},{"name":"two","alias":"b"}]);
+        let group_switch = |doc: &Value, models: &[&str], enabled| {
+            let catalog = loaded(doc);
+            let group = catalog.providers()[1].id.clone();
+            apply(&catalog, doc, &set_models(&group, None, models, enabled))
+        };
+        let all = ["one", "two"];
+        let (off, _) = group_switch(&doc, &all, false).unwrap();
+        assert_eq!(
+            off[API_KEYS]["openai-compatibility"][0]["models"],
+            json!([])
+        );
+        let (on, summary) = group_switch(&off, &all, true).unwrap();
+        assert_eq!(summary, "2 models enabled.");
+        assert_eq!(on, doc);
+
+        let mut taken = off.clone();
+        taken[API_KEYS]["openai-compatibility"][0]["models"] =
+            json!([{"name":"other","alias":"b"}]);
+        assert!(group_switch(&taken, &["one"], true).is_ok());
+        assert_eq!(
+            group_switch(&taken, &all, true),
+            Err("An alias now uses this name. Resolve it before enabling.".into())
+        );
     }
 
     #[test]

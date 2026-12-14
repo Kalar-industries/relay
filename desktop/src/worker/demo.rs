@@ -442,10 +442,9 @@ impl Demo {
                 self.cleared.insert(index);
                 self.refresh(vec!["Local timers cleared. No provider reset.".into()]);
             }
-            Command::OpenUsage { .. } => self.report(
-                "Demo: official Usage page confirmation accepted. No browser opened.",
-                false,
-            ),
+            Command::OpenUsage { .. } => {
+                self.report("Demo: Usage page not opened. No browser started.", false)
+            }
             Command::CheckVersion => {
                 self.snapshot.update_result =
                     Some("Demo · Core v8.1.24 available. No network request sent.".into());
@@ -465,27 +464,32 @@ impl Demo {
                     false,
                 );
             }
-            Command::SetModel {
+            Command::SetModels {
                 index,
                 identity,
-                model,
+                models,
                 enabled,
             } => {
-                if !self.snapshot.bound(&index).is_some_and(|a| {
-                    a.identity == identity
-                        && !a.disabled
-                        && a.model_access
-                            .iter()
-                            .any(|m| m.id == model && m.enabled != enabled)
-                }) {
+                if !self
+                    .snapshot
+                    .bound(&index)
+                    .is_some_and(|a| a.can_switch(&identity, &models, enabled))
+                {
                     return self.report("Account or model changed", true);
                 }
-                if enabled {
-                    self.disabled_models.remove(&(index, model));
-                } else {
-                    self.disabled_models.insert((index, model));
+                let count = models.len();
+                for model in models {
+                    if enabled {
+                        self.disabled_models.remove(&(index.clone(), model));
+                    } else {
+                        self.disabled_models.insert((index.clone(), model));
+                    }
                 }
-                self.refresh(vec!["Sample model saved".into()]);
+                self.refresh(vec![format!(
+                    "{count} sample {} {}",
+                    if count == 1 { "model" } else { "models" },
+                    if enabled { "enabled" } else { "disabled" }
+                )]);
             }
             Command::AccountAction {
                 index,
@@ -642,10 +646,10 @@ mod tests {
         let mut demo = Demo::new();
         let index = "claude-work.json";
         let model = CLAUDE_MODELS[0];
-        let change = |enabled| Command::SetModel {
+        let change = |enabled| Command::SetModels {
             index: index.into(),
             identity: format!("demo-{index}"),
-            model: model.into(),
+            models: vec![model.into()],
             enabled,
         };
         let enabled = |demo: &Demo, name: &str| {
@@ -666,6 +670,39 @@ mod tests {
         assert!(enabled(&demo, "claude-lab.json"));
         demo.handle(change(true));
         assert!(enabled(&demo, index));
+
+        let bulk = |models: Vec<String>, enabled| Command::SetModels {
+            index: index.into(),
+            identity: format!("demo-{index}"),
+            models,
+            enabled,
+        };
+        let all: Vec<String> = demo
+            .snapshot
+            .activity
+            .identity(index)
+            .unwrap()
+            .model_access
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        assert!(all.len() > 1);
+        demo.handle(bulk(vec![all[0].clone(), all[0].clone()], false));
+        assert!(demo.snapshot.error);
+        assert!(enabled(&demo, index));
+        demo.handle(bulk(all.clone(), false));
+        assert!(!demo.snapshot.error, "{}", demo.snapshot.message);
+        let access = |demo: &Demo| {
+            demo.snapshot
+                .activity
+                .identity(index)
+                .unwrap()
+                .model_access
+                .clone()
+        };
+        assert!(access(&demo).iter().all(|m| !m.enabled));
+        demo.handle(bulk(all, true));
+        assert!(access(&demo).iter().all(|m| m.enabled));
     }
 
     #[test]

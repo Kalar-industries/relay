@@ -124,6 +124,19 @@ impl Identity {
             .flatten()
             .filter(move |c| c.retry_at > now)
     }
+
+    pub fn can_switch(&self, identity: &str, models: &[String], enabled: bool) -> bool {
+        !self.disabled
+            && self.identity == identity
+            && !models.is_empty()
+            && models.iter().enumerate().all(|(i, id)| {
+                !models[..i].contains(id)
+                    && self
+                        .model_access
+                        .iter()
+                        .any(|m| &m.id == id && m.enabled != enabled)
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

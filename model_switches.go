@@ -172,15 +172,17 @@ func (f *featureAPI) modelAccess(a *auth.Auth, sources []string) ([]modelAccess,
 	return access, s
 }
 
-func (f *featureAPI) changeModel(a *auth.Auth, in accountInput) (map[string]any, bool) {
+func (f *featureAPI) changeModels(a *auth.Auth, in accountInput, targets []string) (map[string]any, bool) {
 	current, ok := f.manager.GetByID(a.ID)
 	if !ok || binding(current) != in.Identity || current.Index != in.Index || current.FileName != a.FileName || current.Provider != a.Provider {
 		return nil, false
 	}
 	models := cliproxy.GlobalModelRegistry().GetModelsForClient(current.ID)
 	access, s := f.modelAccess(current, sourceModels(current, models))
-	if !slices.Contains(access, modelAccess{in.Model, !*in.Enabled}) {
-		return nil, false
+	for _, id := range targets {
+		if !slices.Contains(access, modelAccess{id, !*in.Enabled}) {
+			return nil, false
+		}
 	}
 	raw, err := readPrivate(filepath.Join(f.snap.cfg.AuthDir, filepath.Base(current.FileName)))
 	var disk map[string]any
@@ -197,9 +199,9 @@ func (f *featureAPI) changeModel(a *auth.Auth, in accountInput) (map[string]any,
 		return nil, false
 	}
 	if *in.Enabled {
-		s.Off = slices.DeleteFunc(s.Off, func(id string) bool { return id == in.Model })
+		s.Off = slices.DeleteFunc(s.Off, func(id string) bool { return slices.Contains(targets, id) })
 	} else {
-		s.Off = append(s.Off, in.Model)
+		s.Off = append(s.Off, targets...)
 	}
 	// The SDK fields endpoint looks up the ID in "name". Other keys
 	// become credential metadata, including an auth_index if supplied.
@@ -208,4 +210,11 @@ func (f *featureAPI) changeModel(a *auth.Auth, in accountInput) (map[string]any,
 		patch["relay_model_switches"] = s
 	}
 	return patch, true
+}
+
+func exactModels(ids []string) bool {
+	if len(ids) == 0 || len(ids) > 512 || len(slices.Compact(slices.Sorted(slices.Values(ids)))) != len(ids) {
+		return false
+	}
+	return !slices.ContainsFunc(ids, func(id string) bool { return !exactModel(id) })
 }

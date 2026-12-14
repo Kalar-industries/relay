@@ -49,11 +49,7 @@ impl Confirm {
     fn needs_input(&self) -> bool {
         !matches!(
             self.command,
-            Some(
-                crate::Command::OpenUsage { .. }
-                    | crate::Command::Login(_)
-                    | crate::Command::ClearLocal { .. }
-            )
+            Some(crate::Command::Login(_) | crate::Command::ClearLocal { .. })
         )
     }
 }
