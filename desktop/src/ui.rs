@@ -19,7 +19,7 @@ pub fn apply_theme(theme: Theme, appearance: WindowAppearance) {
     });
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Swatch(u32, u32);
 
 pub fn paint(s: Swatch) -> Rgba {

@@ -109,6 +109,13 @@ impl Entry<'_> {
         items
     }
 
+    fn weekly_bar(&self, now: DateTime<Utc>) -> Option<WeeklyBar> {
+        match self {
+            Self::OAuth(a) => Some(WeeklyBar::new(a, now)),
+            Self::Api(_) => None,
+        }
+    }
+
     fn timer<'a>(&self, state: &'a Snapshot, now: DateTime<Utc>) -> Option<&'a Cooldown> {
         if !state.running || !state.activity.fresh(now) {
             return None;
@@ -169,19 +176,92 @@ impl Entry<'_> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum WeeklyBar {
+    Used(f64),
+    Disabled,
+    Unknown,
+}
+
+impl WeeklyBar {
+    fn new(a: &Account, now: DateTime<Utc>) -> Self {
+        if a.availability == Availability::Disabled {
+            return Self::Disabled;
+        }
+        a.health
+            .usage
+            .as_ref()
+            .filter(|u| {
+                Provider::parse(&a.provider).is_some()
+                    && u.resets_at > now
+                    && u.used_percent.is_finite()
+            })
+            .map_or(Self::Unknown, |u| {
+                Self::Used(u.used_percent.clamp(0., 100.))
+            })
+    }
+
+    fn swatch(&self) -> Swatch {
+        match self {
+            Self::Used(used) if *used >= 100. => RED,
+            Self::Used(used) if *used >= 80. => AMBER,
+            _ => VIOLET,
+        }
+    }
+
+    fn summary(&self) -> String {
+        match self {
+            Self::Used(used) => format!("{}% used", percent(*used)),
+            Self::Disabled => "Disabled".into(),
+            Self::Unknown => "—".into(),
+        }
+    }
+
+    fn view(&self) -> Div {
+        let fill = match self {
+            Self::Used(used) => (used / 100.) as f32,
+            _ => 0.,
+        };
+        row()
+            .child(strip_label("Week"))
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(paint(TRACK))
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(paint(self.swatch()))
+                            .w(relative(fill)),
+                    ),
+            )
+            .child(label(self.summary(), 11., MUTED))
+    }
+}
+
+fn strip_label(text: &'static str) -> Div {
+    label(text, 11., MUTED).w(px(34.)).flex_shrink_0()
+}
+
+fn percent(value: f64) -> String {
+    if value > 0. && value < 0.1 {
+        "<0.1".into()
+    } else if value > 99.9 && value < 100. {
+        ">99.9".into()
+    } else {
+        format!("{value:.1}").trim_end_matches(".0").to_owned()
+    }
+}
+
 fn quota_text(name: &str, window: Option<(f64, DateTime<Utc>)>, now: DateTime<Utc>) -> String {
     let Some((used, reset)) = window.filter(|(_, reset)| *reset > now) else {
         return format!("{name} unknown");
     };
     let minutes = (reset - now).num_minutes();
-    let left = 100. - used;
-    let remaining = if left > 0. && left < 0.1 {
-        "<0.1".into()
-    } else if left > 99.9 && left < 100. {
-        ">99.9".into()
-    } else {
-        format!("{left:.1}").trim_end_matches(".0").to_owned()
-    };
+    let remaining = percent(100. - used);
     let countdown = if minutes == 0 {
         "<1m".to_owned()
     } else if minutes < 1440 {
@@ -513,6 +593,7 @@ impl Relay {
             .gap(px(7.))
             .child(row().child(details).child(switch))
             .child(self.request_strip(&indices))
+            .when_some(entry.weekly_bar(now), |d, bar| d.child(bar.view()))
             .child(row().flex_wrap().gap(px(16.)).children(
                 entry.quotas(now).into_iter().map(|text| {
                     label(text, 12., MUTED).whitespace_nowrap().flex_shrink_0()
@@ -1028,7 +1109,7 @@ impl Relay {
             )
         };
         row()
-            .child(label("1h", 11., MUTED))
+            .child(strip_label("1h"))
             .child(
                 row()
                     .gap(px(2.))
@@ -1096,8 +1177,10 @@ impl Relay {
 
 #[cfg(test)]
 mod tests {
-    use super::{Filter, Requests, Snapshot, Utc};
-    use chrono::Duration;
+    use super::{Entry, Filter, Requests, Snapshot, Utc, WeeklyBar};
+    use crate::ui::{AMBER, RED, VIOLET};
+    use crate::worker::Availability;
+    use chrono::{DateTime, Duration};
     use serde_json::json;
 
     fn demo() -> Snapshot {
@@ -1132,6 +1215,66 @@ mod tests {
         assert!(week[2].starts_with("Opus 37% left"));
         assert!(week[3].starts_with("Fable 88% left"));
         assert_eq!(entries[7].quotas(now), ["No provider quota"]);
+    }
+
+    #[test]
+    fn weekly_bar_shows_used_share_with_warning_tones_and_hides_stale_windows() {
+        let now = Utc::now();
+        let reset = now + Duration::days(3);
+        let state = demo();
+        let template = &state.accounts[0];
+        let bar = |availability, usage: Option<(f64, DateTime<Utc>)>| {
+            let mut account = template.clone();
+            account.availability = availability;
+            account.health.usage = usage.and_then(|(used, resets_at)| {
+                let mut window = template.health.usage.clone()?;
+                window.used_percent = used;
+                window.resets_at = resets_at;
+                Some(window)
+            });
+            Entry::OAuth(&account).weekly_bar(now).unwrap()
+        };
+        let normal = bar(Availability::Enabled, Some((23., reset)));
+        assert_eq!(
+            (normal.summary(), normal.swatch()),
+            ("23% used".into(), VIOLET)
+        );
+        let high = bar(Availability::Enabled, Some((80., reset)));
+        assert_eq!((high.summary(), high.swatch()), ("80% used".into(), AMBER));
+        let fine = bar(Availability::Enabled, Some((99.95, reset)));
+        assert_eq!(
+            (fine.summary(), fine.swatch()),
+            (">99.9% used".into(), AMBER)
+        );
+        let exhausted = bar(Availability::Enabled, Some((100., reset)));
+        assert_eq!(
+            (exhausted.summary(), exhausted.swatch()),
+            ("100% used".into(), RED)
+        );
+        assert_eq!(
+            bar(Availability::Enabled, Some((140., reset))),
+            WeeklyBar::Used(100.)
+        );
+        assert_eq!(
+            bar(Availability::Enabled, Some((-5., reset))),
+            WeeklyBar::Used(0.)
+        );
+        for usage in [Some((40., now)), Some((f64::NAN, reset)), None] {
+            assert_eq!(bar(Availability::Enabled, usage), WeeklyBar::Unknown);
+        }
+        assert_eq!(bar(Availability::Enabled, None).summary(), "—");
+        let disabled = bar(Availability::Disabled, Some((40., reset)));
+        assert_eq!(
+            (disabled.summary(), disabled),
+            ("Disabled".into(), WeeklyBar::Disabled)
+        );
+
+        for entry in state.entries() {
+            assert_eq!(
+                entry.weekly_bar(now).is_some(),
+                matches!(entry, Entry::OAuth(_))
+            );
+        }
     }
 
     #[test]
