@@ -1164,7 +1164,10 @@ impl Requests {
 
 impl Relay {
     fn reset_section(&self, a: &Account, cx: &Context<Self>) -> Div {
-        let ready = self.account_ready(a) && a.availability == Availability::Enabled;
+        if a.availability == Availability::Disabled {
+            return label("Unavailable while disabled", 12., MUTED);
+        }
+        let ready = self.account_ready(a);
         match ResetState::new(&self.state, a, Utc::now()) {
             ResetState::Unknown => label("Unknown · select Check quota / health", 12., MUTED),
             ResetState::NoneAvailable => label("No resets available", 12., MUTED),
