@@ -545,10 +545,26 @@ fn expiring_card(item: ExpiringAccount, now: DateTime<Utc>, cx: &Context<Relay>)
 }
 
 fn runway_panel(state: &Snapshot, now: DateTime<Utc>, cx: &Context<Relay>) -> Option<Div> {
-    let runways = runway::forecast(state, now);
+    let mut runways = runway::forecast(state, now);
     if runways.is_empty() {
         return None;
     }
+    runways.sort_by_key(|r| match &r.outcome {
+        Outcome::OutNow { back_at, .. } => (0u8, *back_at),
+        Outcome::GapAhead {
+            out_at,
+            within_week: true,
+            ..
+        } => (1, *out_at),
+        Outcome::GapAhead { out_at, .. } => (2, *out_at),
+        Outcome::Covered {
+            next_restock_at, ..
+        } => (3, *next_restock_at),
+        Outcome::Idle {
+            next_restock_at, ..
+        } => (4, *next_restock_at),
+        Outcome::Unchecked => (5, DateTime::<Utc>::MAX_UTC),
+    });
     let gaps = runways.iter().filter(|r| gap_this_week(r)).count();
     let tight = runways
         .iter()
@@ -661,10 +677,9 @@ fn runway_verdict(r: &Runway, now: DateTime<Utc>) -> (String, String) {
             restock_account,
             within_week: true,
         } => (
-            format!("Runs out in {}", countdown(*out_at, now)),
+            format!("Runs out {}", short_time(*out_at)),
             format!(
-                "({}) · gap {} · back {} ({restock_account} resets){banked}",
-                short_time(*out_at),
+                "· gap {} · back {} ({restock_account} resets){banked}",
                 countdown(*back_at, *out_at),
                 short_time(*back_at)
             ),
@@ -1100,12 +1115,13 @@ mod tests {
         assert!(codex.segments.iter().any(|s| s.blocked));
         assert!(codex.ticks.iter().any(|t| t.ends_gap));
         let (lead, detail) = runway_verdict(codex, now);
-        assert!(lead.starts_with("Runs out in "), "{lead}");
+        assert!(lead.starts_with("Runs out "), "{lead}");
         assert!(
-            detail.contains(" · gap ")
+            detail.starts_with("· gap ")
                 && detail.ends_with("(dev@example.com resets) · 6 banked resets"),
             "{detail}"
         );
+        assert_eq!(runways[3].banked_resets, 0);
 
         let (lead, detail) = runway_verdict(&runways[0], now);
         assert_eq!(lead, "Covered at ~0.5%/hr (recent)");

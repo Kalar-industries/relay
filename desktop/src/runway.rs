@@ -174,13 +174,17 @@ impl Runway {
         let windows: Vec<_> = known.iter().map(|&(_, w)| w).collect();
         let pace = recent_pace(state.quota_history.points(), provider, &pool, now)
             .or_else(|| cycle_pace(&windows, now));
-        let banked_resets = members
-            .iter()
-            .map(|m| match ResetState::new(state, m.account, now) {
-                ResetState::Available { total, .. } => total,
-                _ => 0,
-            })
-            .fold(0_i64, i64::saturating_add);
+        let banked_resets = if provider.has_weekly_quota() {
+            members
+                .iter()
+                .map(|m| match ResetState::new(state, m.account, now) {
+                    ResetState::Available { total, .. } => total,
+                    _ => 0,
+                })
+                .fold(0_i64, i64::saturating_add)
+        } else {
+            0
+        };
         let mut runway = Runway {
             provider,
             pool,
