@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,6 +22,7 @@ import (
 	"unicode"
 
 	"github.com/gin-gonic/gin"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -32,6 +35,13 @@ type featureAPI struct {
 	http      *http.Client
 	snap      *snapshot
 	accountMu sync.Mutex
+	aicodeMu  sync.Mutex
+	aicode    map[string]aicodeToken
+}
+
+type aicodeToken struct {
+	value   string
+	expires time.Time
 }
 
 type accountInput struct {
@@ -240,10 +250,99 @@ func usageURL(a *auth.Auth) string {
 	return "https://chatgpt.com/backend-api/wham/usage"
 }
 
+const (
+	antigravityClientID     = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+	antigravityClientSecret = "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"
+	googleTokenURL          = "https://oauth2.googleapis.com/token"
+	aicodeScope             = "https://www.googleapis.com/auth/aicode"
+	aicodeQuotaURL          = sdkauth.AntigravityAICodeBaseURL + sdkauth.AntigravityAICodeFetchQuotaStatusPath
+)
+
+func (f *featureAPI) aicodeToken(ctx context.Context, a *auth.Auth, refresh string) (token, key string, rejected bool) {
+	sum := sha256.Sum256([]byte(refresh))
+	key = a.Index + ":" + hex.EncodeToString(sum[:])
+	f.aicodeMu.Lock()
+	cached, ok := f.aicode[key]
+	f.aicodeMu.Unlock()
+	if ok && time.Now().Before(cached.expires) {
+		return cached.value, key, false
+	}
+	form := url.Values{"client_id": {antigravityClientID}, "client_secret": {antigravityClientSecret}, "refresh_token": {refresh}, "grant_type": {"refresh_token"}, "scope": {aicodeScope}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, googleTokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", key, false
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", sdkauth.AntigravityUserAgent())
+	res, err := f.http.Do(req)
+	if err != nil {
+		return "", key, false
+	}
+	defer res.Body.Close()
+	var body struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int64  `json:"expires_in"`
+		Scope       string `json:"scope"`
+		Error       string `json:"error"`
+	}
+	_ = json.NewDecoder(io.LimitReader(res.Body, responseLimit)).Decode(&body)
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden || res.StatusCode == http.StatusBadRequest && body.Error == "invalid_grant" {
+		return "", key, true
+	}
+	if res.StatusCode != http.StatusOK || body.AccessToken == "" || body.Scope != aicodeScope {
+		return "", key, false
+	}
+	if body.ExpiresIn > 60 {
+		f.aicodeMu.Lock()
+		if f.aicode == nil {
+			f.aicode = map[string]aicodeToken{}
+		}
+		f.aicode[key] = aicodeToken{body.AccessToken, time.Now().Add(time.Duration(body.ExpiresIn-60) * time.Second)}
+		f.aicodeMu.Unlock()
+	}
+	return body.AccessToken, key, false
+}
+
+func (f *featureAPI) antigravityQuota(ctx context.Context, a *auth.Auth) (int, json.RawMessage, bool) {
+	refresh := meta(a, "refresh_token")
+	if refresh == "" {
+		return 0, nil, false
+	}
+	token, key, rejected := f.aicodeToken(ctx, a, refresh)
+	if rejected {
+		return http.StatusUnauthorized, json.RawMessage(`{}`), true
+	}
+	if token == "" {
+		return 0, nil, false
+	}
+	h := http.Header{"Authorization": {"Bearer " + token}, "User-Agent": {sdkauth.AntigravityUserAgent()}}
+	status, raw, err := f.request(ctx, f.http, http.MethodGet, aicodeQuotaURL, h, nil)
+	if err == nil && status == http.StatusOK {
+		return status, raw, true
+	}
+	if status == http.StatusUnauthorized {
+		f.aicodeMu.Lock()
+		delete(f.aicode, key)
+		f.aicodeMu.Unlock()
+	}
+	return 0, nil, false
+}
+
 func (f *featureAPI) probe(c *gin.Context) {
 	a, _, ok := f.selected(c, false)
 	if !ok {
 		return
+	}
+	if a.Provider == "antigravity" {
+		if status, raw, ok := f.antigravityQuota(c.Request.Context(), a); ok {
+			result := gin.H{"status_code": status, "body": raw, "identity": binding(a)}
+			if status == http.StatusOK {
+				result["resets"] = creditResponse(a, nil, false)
+			}
+			c.JSON(200, result)
+			return
+		}
 	}
 	h, err := oauthHeaders(a)
 	target := usageURL(a)

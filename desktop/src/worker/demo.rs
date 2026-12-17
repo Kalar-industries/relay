@@ -104,7 +104,21 @@ fn window(used: f64, days: i64) -> Window {
     }
 }
 
-fn sample_accounts() -> (Vec<AuthFile>, HashMap<String, Probe>) {
+fn gemini_quota(started: chrono::DateTime<Utc>) -> Value {
+    let at = |offset: Duration| (started + offset).to_rfc3339();
+    json!({"quotaSummary": {"groups": [
+        {"displayName": "Gemini Models", "buckets": [
+            {"bucketId": "gemini-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 0.85, "resetTime": at(Duration::days(5) + Duration::hours(6))},
+            {"bucketId": "gemini-5h", "refreshWindowLabel": "5h", "remainingFraction": 1}
+        ]},
+        {"displayName": "Claude and GPT models", "buckets": [
+            {"bucketId": "3p-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 0.5, "resetTime": at(Duration::days(2) + Duration::hours(12))},
+            {"bucketId": "3p-5h", "refreshWindowLabel": "5h", "remainingFraction": 1}
+        ]}
+    ]}})
+}
+
+fn sample_accounts(started: chrono::DateTime<Utc>) -> (Vec<AuthFile>, HashMap<String, Probe>) {
     let mut lab = account("claude-lab.json", "lab@example.com", "claude", 1);
     lab.status = AuthStatus::Error;
     let mut night = account("codex-night.json", "night@example.com", "codex", 3);
@@ -137,7 +151,12 @@ fn sample_accounts() -> (Vec<AuthFile>, HashMap<String, Probe>) {
         ("codex-dev.json".to_string(), Ok(Some(window(100., 1)))),
         ("codex-team.json".to_string(), Err(ProbeError::Unreachable)),
         ("codex-night.json".to_string(), Ok(Some(window(81., 5)))),
-        ("antigravity-gemini.json".to_string(), Ok(None)),
+        (
+            "antigravity-gemini.json".to_string(),
+            Ok(Provider::Antigravity
+                .weekly(&gemini_quota(started), started)
+                .unwrap_or_default()),
+        ),
     ]);
     (files, probes)
 }
@@ -158,7 +177,8 @@ struct Demo {
 impl Demo {
     fn new() -> Demo {
         let doc = sample_config();
-        let (files, probes) = sample_accounts();
+        let started = Utc::now();
+        let (files, probes) = sample_accounts(started);
         let mut demo = Demo {
             doc,
             catalog: Catalog::default(),
@@ -172,7 +192,7 @@ impl Demo {
                 ..Snapshot::default()
             },
             added: 0,
-            started: Utc::now(),
+            started,
             cleared: Default::default(),
             sequence: 0,
             disabled_models: Default::default(),
@@ -227,7 +247,10 @@ impl Demo {
         };
         for a in &mut self.snapshot.accounts {
             a.identity = format!("demo-{}", a.name);
-            if a.health.usage.is_some() {
+            if a.provider == Provider::Antigravity.name() && a.health.usage.is_some() {
+                a.additional =
+                    Provider::Antigravity.additional_windows(&gemini_quota(self.started), now);
+            } else if a.health.usage.is_some() {
                 a.additional.five_hour = Some(Window {
                     used_percent: 23.,
                     resets_at: self.started + Duration::hours(3),

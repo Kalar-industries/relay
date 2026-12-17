@@ -121,7 +121,8 @@ impl Entry<'_> {
     fn weekly_bar(&self, now: DateTime<Utc>) -> Option<QuotaBarState> {
         match self {
             Self::OAuth(a)
-                if !Provider::parse(&a.provider).is_some_and(Provider::has_weekly_quota) =>
+                if a.health.usage.is_none()
+                    && !Provider::parse(&a.provider).is_some_and(Provider::has_weekly_quota) =>
             {
                 None
             }
@@ -130,7 +131,7 @@ impl Entry<'_> {
                 a.health
                     .usage
                     .as_ref()
-                    .map(|u| (u.used_percent, u.resets_at)),
+                    .map(|u| (u.used_percent, Some(u.resets_at))),
                 now,
             )),
             Self::Api(_) => None,
@@ -204,20 +205,22 @@ impl Entry<'_> {
 enum QuotaBarState {
     Active {
         used_percent: f64,
-        resets_at: DateTime<Utc>,
+        resets_at: Option<DateTime<Utc>>,
     },
     Disabled,
     Unknown,
 }
 
 impl QuotaBarState {
-    fn new(a: &Account, window: Option<(f64, DateTime<Utc>)>, now: DateTime<Utc>) -> Self {
+    fn new(a: &Account, window: Option<(f64, Option<DateTime<Utc>>)>, now: DateTime<Utc>) -> Self {
         if a.availability == Availability::Disabled {
             return Self::Disabled;
         }
         window
             .filter(|(used, reset)| {
-                Provider::parse(&a.provider).is_some() && *reset > now && used.is_finite()
+                Provider::parse(&a.provider).is_some()
+                    && reset.is_none_or(|reset| reset > now)
+                    && used.is_finite()
             })
             .map_or(Self::Unknown, |(used, resets_at)| Self::Active {
                 used_percent: used.clamp(0., 100.),
@@ -250,8 +253,11 @@ impl QuotaBarState {
 
     fn reset_summary(&self, now: DateTime<Utc>) -> String {
         match self {
-            Self::Active { resets_at, .. } => compact_countdown(*resets_at, now),
-            Self::Disabled | Self::Unknown => String::new(),
+            Self::Active {
+                resets_at: Some(reset),
+                ..
+            } => compact_countdown(*reset, now),
+            Self::Active { .. } | Self::Disabled | Self::Unknown => String::new(),
         }
     }
 
@@ -262,7 +268,7 @@ impl QuotaBarState {
                 resets_at,
             } => (
                 format!("{}% used", percent(*used_percent)),
-                Some(countdown(*resets_at, now)),
+                resets_at.map(|reset| countdown(reset, now)),
             ),
             Self::Disabled => ("Disabled".into(), None),
             Self::Unknown => ("Unknown".into(), None),
@@ -301,25 +307,43 @@ impl UsageBarRow {
             .health
             .usage
             .as_ref()
-            .map(|u| (u.used_percent, u.resets_at));
+            .map(|u| (u.used_percent, Some(u.resets_at)));
         let five_hour = a
             .additional
             .five_hour
-            .map(|w| (w.used_percent, w.resets_at));
+            .map(|w| (w.used_percent, Some(w.resets_at)));
         [bar("Weekly", weekly), bar("5h", five_hour)]
             .into_iter()
-            .chain(
-                a.additional
-                    .scoped
+            .chain(a.additional.scoped.iter().map(|s| {
+                bar(
+                    &s.name,
+                    Some((s.window.used_percent, Some(s.window.resets_at))),
+                )
+            }))
+            .collect()
+    }
+
+    fn groups(a: &Account, now: DateTime<Utc>) -> Vec<(&str, Vec<Self>)> {
+        a.additional
+            .groups
+            .iter()
+            .map(|group| {
+                let rows = group
+                    .windows
                     .iter()
-                    .map(|s| bar(&s.name, Some((s.window.used_percent, s.window.resets_at)))),
-            )
+                    .map(|w| Self {
+                        name: w.label.clone(),
+                        state: QuotaBarState::new(a, Some((w.used_percent, w.resets_at)), now),
+                    })
+                    .collect();
+                (group.name.as_str(), rows)
+            })
             .collect()
     }
 
     fn view(&self, now: DateTime<Utc>) -> Div {
         let (used, reset) = self.state.detail(now);
-        let used = if reset.is_some() {
+        let used = if matches!(self.state, QuotaBarState::Active { .. }) {
             bold(used, 12., INK)
         } else {
             label(used, 12., MUTED)
@@ -1106,6 +1130,7 @@ impl Relay {
         let open = self.expanded.contains(&entry.key());
         let ready = self.account_ready(a);
         let quota = entry.provider().is_some_and(Provider::has_weekly_quota);
+        let usage = quota || entry.provider() == Some(Provider::Antigravity);
         stack()
             .child(self.entry_header(entry, sub, cx))
             .when(open, |d| {
@@ -1129,7 +1154,7 @@ impl Relay {
                             )
                         })
                         .when_some(self.cooldown_alert(&a.index, cx), |d, alert| d.child(alert))
-                        .child(self.usage_card(a, quota, ready, cx))
+                        .child(self.usage_card(a, quota, usage, ready, cx))
                         .when(quota, |d| d.child(self.reset_card(a, ready, cx)))
                         .child(self.models_card(entry, cx))
                         .when(!self.state.automatic, |d| {
@@ -1173,13 +1198,30 @@ impl Relay {
             })
     }
 
-    fn usage_card(&self, a: &Account, quota: bool, ready: bool, cx: &Context<Self>) -> Div {
+    fn usage_card(
+        &self,
+        a: &Account,
+        quota: bool,
+        usage: bool,
+        ready: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let now = Utc::now();
+        let groups = UsageBarRow::groups(a, now);
         let reason = match (quota, a.availability, a.health.quota) {
             (true, Availability::Enabled, Check::Unknown(why)) => Some(why.to_string()),
+            (false, Availability::Enabled, _) if usage && groups.is_empty() => {
+                Some(match a.checked_at {
+                    Some(_) => {
+                        "Quota details unavailable. Check again, or Relink if this continues."
+                            .into()
+                    }
+                    None => "Select Check quota to load usage.".into(),
+                })
+            }
             _ => None,
         };
-        let (title, action) = if quota {
+        let (title, action) = if usage {
             ("Usage", "Check quota")
         } else {
             ("Sign-in", "Check sign-in")
@@ -1205,6 +1247,13 @@ impl Relay {
             .when(quota, |d| {
                 d.children(UsageBarRow::all(a, now).iter().map(|bar| bar.view(now)))
             })
+            .children(groups.into_iter().map(|(name, rows)| {
+                stack()
+                    .gap(px(6.))
+                    .pt(px(4.))
+                    .child(bold(name.to_owned(), 12., MUTED))
+                    .children(rows.iter().map(|bar| bar.view(now)))
+            }))
             .when_some(reason, |d, why| d.child(label(why, 12., MUTED)))
             .when_some(self.state.checks.get(&a.index), |d, note| {
                 d.child(label(note.clone(), 11., MUTED))
@@ -1639,7 +1688,7 @@ mod tests {
         let reset = now + Duration::days(5) + Duration::hours(4) + Duration::minutes(1);
         let active = |used_percent| QuotaBarState::Active {
             used_percent,
-            resets_at: reset,
+            resets_at: Some(reset),
         };
         let detail = |used: &str, reset: &str| (used.to_owned(), Some(reset.to_owned()));
         assert_eq!(active(42.).detail(now), detail("42% used", "5d:04h:01m"));
@@ -1780,9 +1829,15 @@ mod tests {
         let now = Utc::now();
         let active = QuotaBarState::Active {
             used_percent: 57.,
-            resets_at: now + Duration::days(6) + Duration::hours(23),
+            resets_at: Some(now + Duration::days(6) + Duration::hours(23)),
         };
         assert_eq!(active.reset_summary(now), "6d23h left");
+        let fresh = QuotaBarState::Active {
+            used_percent: 0.,
+            resets_at: None,
+        };
+        assert_eq!(fresh.reset_summary(now), "");
+        assert_eq!(fresh.detail(now), ("0% used".into(), None));
         assert_eq!(QuotaBarState::Unknown.reset_summary(now), "");
         assert_eq!(QuotaBarState::Disabled.reset_summary(now), "");
     }
@@ -1842,9 +1897,66 @@ mod tests {
         for entry in state.entries() {
             assert_eq!(
                 entry.weekly_bar(now).is_some(),
-                matches!(entry, Entry::OAuth(a) if a.provider != "antigravity")
+                matches!(entry, Entry::OAuth(_))
             );
         }
+        let mut signed_in = account(&state, "antigravity-gemini.json").clone();
+        signed_in.health.usage = None;
+        assert_eq!(Entry::OAuth(&signed_in).weekly_bar(now), None);
+    }
+
+    #[test]
+    fn gemini_usage_groups_show_each_pool_and_fresh_windows_without_countdown() {
+        let state = demo();
+        let gemini = account(&state, "antigravity-gemini.json");
+        let now = Utc::now();
+        let groups: Vec<_> = UsageBarRow::groups(gemini, now)
+            .into_iter()
+            .map(|(name, rows)| {
+                let rows: Vec<_> = rows
+                    .iter()
+                    .map(|r| {
+                        let (used, reset) = r.state.detail(now);
+                        (r.name.clone(), used, reset.map(|r| r[..2].to_owned()))
+                    })
+                    .collect();
+                (name.to_owned(), rows)
+            })
+            .collect();
+        let row = |name: &str, used: &str, reset: Option<&str>| {
+            (name.to_owned(), used.to_owned(), reset.map(str::to_owned))
+        };
+        assert_eq!(
+            groups,
+            [
+                (
+                    "Gemini Models".to_owned(),
+                    vec![
+                        row("Weekly", "15% used", Some("5d")),
+                        row("5h", "0% used", None)
+                    ]
+                ),
+                (
+                    "Claude and GPT models".to_owned(),
+                    vec![
+                        row("Weekly", "50% used", Some("2d")),
+                        row("5h", "0% used", None)
+                    ]
+                ),
+            ]
+        );
+        let week = Entry::OAuth(gemini).weekly_bar(now).unwrap();
+        assert_eq!(week.summary(), "50% used");
+        assert!(week.reset_summary(now).starts_with("2d1"));
+        assert_eq!(gemini.health.headline(gemini.availability), "Ready");
+        let mut disabled = gemini.clone();
+        disabled.availability = Availability::Disabled;
+        assert!(
+            UsageBarRow::groups(&disabled, now)
+                .iter()
+                .flat_map(|(_, rows)| rows)
+                .all(|r| r.state == QuotaBarState::Disabled)
+        );
     }
 
     #[test]

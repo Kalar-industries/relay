@@ -139,8 +139,7 @@ fn hours_until(reset: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
 }
 
 fn watched(a: &Account) -> Option<Provider> {
-    Provider::parse(&a.provider)
-        .filter(|p| p.has_weekly_quota() && a.availability == Availability::Enabled)
+    Provider::parse(&a.provider).filter(|_| a.availability == Availability::Enabled)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,6 +162,7 @@ impl ExpiringAccount {
         now: DateTime<Utc>,
     ) -> Option<Self> {
         let mut pools: Vec<_> = Pool::weekly(a, now)
+            .filter(|_| a.additional.groups.is_empty())
             .into_iter()
             .chain(a.additional.scoped.iter().filter_map(|s| {
                 Pool::new(
@@ -348,25 +348,25 @@ impl Relay {
     }
 
     fn quota_summary(&self, a: &Account, now: DateTime<Utc>) -> Div {
+        let quota = a
+            .health
+            .usage
+            .as_ref()
+            .filter(|u| u.resets_at > now)
+            .map(|u| format!("{:.0}% left", 100. - u.used_percent));
         if !Provider::parse(&a.provider).is_some_and(Provider::has_weekly_quota) {
-            let status = match a.health.auth {
-                Check::Ok => "Signed in",
-                Check::Failed(_) => "Sign in again",
-                Check::Unknown(_) => "Not checked",
+            let status = match (a.health.auth, quota) {
+                (Check::Failed(_), _) => "Sign in again".into(),
+                (_, Some(left)) => left,
+                (Check::Ok, None) => "Signed in".into(),
+                (Check::Unknown(_), None) => "Not checked".into(),
             };
             return row()
                 .flex_shrink_0()
                 .child(bold(status, 12., VIOLET))
                 .child(div().w(px(98.)));
         }
-        let quota = a
-            .health
-            .usage
-            .as_ref()
-            .filter(|u| u.resets_at > now)
-            .map_or("Quota unknown".into(), |u| {
-                format!("{:.0}% left", 100. - u.used_percent)
-            });
+        let quota = quota.unwrap_or_else(|| "Quota unknown".into());
         row().flex_shrink_0().child(bold(quota, 12., VIOLET)).child(
             label(
                 match ResetState::new(&self.state, a, now) {
@@ -574,10 +574,10 @@ mod tests {
     }
 
     #[test]
-    fn demo_overview_flags_the_active_claude_account_to_watch() {
+    fn demo_overview_flags_the_active_claude_and_gemini_pools_to_watch() {
         let state = demo();
         let report = ExpiringReport::build(&state, Utc::now());
-        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items.len(), 2);
         let work = &report.items[0];
         assert_eq!(work.key, "oauth:claude-work.json");
         assert_eq!(work.urgency, Urgency::Watch);
@@ -586,6 +586,18 @@ mod tests {
         assert_eq!(work.driver.remaining_pct, 58.);
         let others: Vec<_> = work.others.iter().map(|p| p.name()).collect();
         assert_eq!(others, ["Opus", "Fable"]);
+        let gemini = &report.items[1];
+        assert_eq!(gemini.key, "oauth:antigravity-gemini.json");
+        assert_eq!(gemini.urgency, Urgency::Watch);
+        assert_eq!(gemini.role, Some(RoutingRole::ActiveNext));
+        assert_eq!(gemini.driver.scope.as_deref(), Some("Claude & GPT"));
+        assert_eq!(gemini.driver.remaining_pct, 50.);
+        let others: Vec<_> = gemini
+            .others
+            .iter()
+            .map(|p| (p.name(), p.remaining_pct))
+            .collect();
+        assert_eq!(others, [("Gemini", 85.)]);
         assert_eq!(report.soonest_calm, None);
     }
 
@@ -619,6 +631,7 @@ mod tests {
                 ("work@example.com", BurnFast, Some(ActiveNext)),
                 ("team@example.com", BurnFast, Some(ActiveNext)),
                 ("night@example.com", Watch, Some(Cooldown)),
+                ("gemini@example.com", Watch, Some(ActiveNext)),
                 ("personal@example.com", Watch, Some(Queued(2))),
             ]
         );
@@ -645,7 +658,7 @@ mod tests {
             );
             let report = ExpiringReport::build(&state, now);
             let work = &report.items[0];
-            assert_eq!(report.items.len(), 1);
+            assert_eq!(work.key, "oauth:claude-work.json");
             assert_eq!(work.urgency, Urgency::BurnFast);
             assert_eq!(work.driver.scope.as_deref(), Some("Fable"));
             assert_eq!(work.driver.remaining_pct, 83.);
@@ -681,6 +694,15 @@ mod tests {
         let now = Utc::now();
         let mut state = demo();
         weekly(&mut state, "claude-work.json", 58., now + Duration::days(5));
+        let later = now + Duration::days(5);
+        weekly(&mut state, "antigravity-gemini.json", 50., later);
+        scoped(
+            &mut state,
+            "antigravity-gemini.json",
+            "Claude & GPT",
+            50.,
+            later,
+        );
         let report = ExpiringReport::build(&state, now);
         assert!(report.items.is_empty());
         let (label, resets_at) = report.soonest_calm.unwrap();

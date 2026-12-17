@@ -312,6 +312,12 @@ mod tests {
             assert_eq!(health.usage, None);
             assert_eq!(health.headline(availability), headline);
         }
+        let (availability, health) = assess(&gemini, Some(&Ok(Some(window(50., false)))));
+        assert_eq!((health.auth, health.quota), (Check::Ok, Check::Ok));
+        assert_eq!(health.usage.as_ref().map(|u| u.used_percent), Some(50.));
+        assert_eq!(health.headline(availability), "Ready");
+        let (availability, health) = assess(&gemini, Some(&Ok(Some(window(100., true)))));
+        assert_eq!(health.headline(availability), "Limit reached");
     }
 
     #[test]

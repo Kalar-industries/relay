@@ -289,14 +289,23 @@ func TestChangedConfigDeniesUntilRestart(t *testing.T) {
 
 func get(t *testing.T, a *attempt, target string) int {
 	t.Helper()
+	code, _ := page(t, a, target)
+	return code
+}
+
+func page(t *testing.T, a *attempt, target string) (int, string) {
+	t.Helper()
 	client := &http.Client{Timeout: 5 * time.Second}
 	res, err := client.Get("http://" + a.addr + target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.Copy(io.Discard, res.Body)
-	res.Body.Close()
-	return res.StatusCode
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(res.Body)
+	if res.Header.Get("Content-Type") != "text/html; charset=utf-8" || res.Header.Get("X-Content-Type-Options") != "nosniff" || res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("callback headers %v", res.Header)
+	}
+	return res.StatusCode, string(raw)
 }
 
 func closed(t *testing.T, addr string) {
@@ -336,6 +345,10 @@ func TestOAuthCallbackValidatesStateAndDispatchesOnce(t *testing.T) {
 		}
 		a := f.login(t, path)
 		_, port, _ := net.SplitHostPort(a.addr)
+		code, body := page(t, a, p.path+"?state=wrong-reflected&code=x")
+		if code != 400 || !strings.Contains(body, "Sign-in did not complete") || strings.Contains(body, "reflected") {
+			t.Fatalf("rejected callback page %d %q", code, body)
+		}
 		for _, bad := range []string{
 			p.path + "?state=wrong&code=x",
 			p.path + "?state=" + a.state,
@@ -355,8 +368,9 @@ func TestOAuthCallbackValidatesStateAndDispatchesOnce(t *testing.T) {
 		if len(f.recorded()) != 0 {
 			t.Fatalf("invalid callbacks dispatched: %v", f.recorded())
 		}
-		if got := get(t, a, p.path+"?state="+a.state+"&code=secret-code"); got != 200 {
-			t.Fatalf("valid callback = %d", got)
+		code, body = page(t, a, p.path+"?state="+a.state+"&code=secret-code")
+		if code != 200 || !strings.Contains(body, "Signed in to Relay") || strings.Contains(body, "secret-code") || strings.Contains(body, a.state) {
+			t.Fatalf("valid callback = %d %q", code, body)
 		}
 		closed(t, a.addr)
 		calls := f.recorded()

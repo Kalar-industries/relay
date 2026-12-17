@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -147,7 +148,7 @@ func (m *loginManager) callback(a *attempt, w http.ResponseWriter, r *http.Reque
 	if r.Context().Err() != nil || r.Method != http.MethodGet || r.URL.Path != a.provider.path || !host || !single ||
 		subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(a.state)) != 1 ||
 		(q.Get("code") == "") == (q.Get("error") == "") {
-		w.WriteHeader(http.StatusBadRequest)
+		finish(w, http.StatusBadRequest)
 		return
 	}
 	status := http.StatusConflict
@@ -155,7 +156,37 @@ func (m *loginManager) callback(a *attempt, w http.ResponseWriter, r *http.Reque
 		status = m.dispatch(r.Context(), a, q.Get("code"), q.Get("error"))
 		a.cancel()
 	})
+	finish(w, status)
+}
+
+const callbackPage = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>%[1]s</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:Canvas;color:CanvasText}
+main{max-width:28rem;padding:2rem;text-align:center}
+h1{margin:0 0 .5rem;font-size:1.25rem;font-weight:600}
+p{margin:0;opacity:.7}
+</style>
+</head>
+<body><main><h1>%[1]s</h1><p>%[2]s</p></main></body>
+</html>
+`
+
+func finish(w http.ResponseWriter, status int) {
+	title, body := "Sign-in did not complete", "Return to Relay and try again."
+	if status == http.StatusOK {
+		title, body = "Signed in to Relay", "You can close this tab and return to Relay."
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, callbackPage, title, body)
 }
 
 func (m *loginManager) dispatch(ctx context.Context, a *attempt, code, reason string) int {

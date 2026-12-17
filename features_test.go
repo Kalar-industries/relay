@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
@@ -339,5 +340,91 @@ func TestSwitchRulesRestoreCredentialOverridesAndRejectDrift(t *testing.T) {
 	}
 	if checkModelOverrides(nil, dir, map[string][]string{"claude": global}) == nil {
 		t.Fatal("silently bypassed changed inherited rules")
+	}
+}
+
+func TestAntigravityProbeReadsQuotaWithCachedAICodeToken(t *testing.T) {
+	const quota = `{"quotaSummary":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","refreshWindowLabel":"weekly","remainingFraction":1,"resetTime":"2026-12-24T18:38:00Z"}]}]}}`
+	manager := auth.NewManager(nil, nil, nil)
+	register := func(id string, metadata map[string]any) *auth.Auth {
+		a, err := manager.Register(context.Background(), &auth.Auth{ID: id, FileName: id, Provider: "antigravity", Metadata: metadata})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, _ = manager.GetByID(a.ID)
+		return a
+	}
+	fresh := register("fresh.json", map[string]any{"access_token": "access-fresh", "refresh_token": "refresh-fresh"})
+	revoked := register("revoked.json", map[string]any{"access_token": "access-revoked", "refresh_token": "refresh-revoked"})
+	legacy := register("legacy.json", map[string]any{"access_token": "access-legacy", "refresh_token": "refresh-legacy"})
+	bare := register("bare.json", map[string]any{"access_token": "access-bare"})
+	calls := map[string]int{}
+	reply := func(status int, body string) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+	}
+	f := &featureAPI{manager: manager, http: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case googleTokenURL:
+			if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" || r.ParseForm() != nil {
+				t.Fatal("bad token request")
+			}
+			if r.PostForm.Get("client_id") != antigravityClientID || r.PostForm.Get("grant_type") != "refresh_token" || r.PostForm.Get("scope") != aicodeScope {
+				t.Fatal("bad token form", r.PostForm)
+			}
+			refresh := r.PostForm.Get("refresh_token")
+			calls["token:"+refresh]++
+			switch refresh {
+			case "refresh-fresh":
+				return reply(200, `{"access_token":"aicode-fresh","expires_in":3599,"scope":"`+aicodeScope+`"}`)
+			case "refresh-revoked":
+				return reply(400, `{"error":"invalid_grant"}`)
+			}
+			return reply(200, `{"access_token":"wide","expires_in":3599,"scope":"https://www.googleapis.com/auth/cloud-platform"}`)
+		case aicodeQuotaURL:
+			calls["quota"]++
+			if r.Header.Get("Authorization") != "Bearer aicode-fresh" || r.Header.Get("User-Agent") != sdkauth.AntigravityUserAgent() {
+				t.Fatal("bad quota request", r.Header)
+			}
+			return reply(200, quota)
+		case usageURL(fresh):
+			calls["userinfo:"+r.Header.Get("Authorization")]++
+			return reply(200, `{"email":"user@example.com"}`)
+		}
+		t.Fatal("unexpected request", r.URL)
+		return nil, nil
+	})}}
+	probe := func(a *auth.Auth) (float64, string) {
+		raw, _ := json.Marshal(accountInput{Index: a.Index})
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/relay/probe", strings.NewReader(string(raw)))
+		f.probe(c)
+		var out struct {
+			Status float64         `json:"status_code"`
+			Body   json.RawMessage `json:"body"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return out.Status, string(out.Body)
+	}
+	for range 2 {
+		if status, body := probe(fresh); status != 200 || body != quota {
+			t.Fatal(status, body)
+		}
+	}
+	if calls["token:refresh-fresh"] != 1 || calls["quota"] != 2 {
+		t.Fatal("aicode token not reused", calls)
+	}
+	if status, _ := probe(revoked); status != 401 || calls["userinfo:Bearer access-revoked"] != 0 {
+		t.Fatal("revoked grant was not a sign-in failure", status, calls)
+	}
+	for _, a := range []*auth.Auth{legacy, bare} {
+		if status, body := probe(a); status != 200 || !strings.Contains(body, "user@example.com") {
+			t.Fatal(a.ID, status, body)
+		}
+	}
+	if calls["userinfo:Bearer access-legacy"] != 1 || calls["userinfo:Bearer access-bare"] != 1 || calls["quota"] != 2 {
+		t.Fatal("fallback did not check sign-in", calls)
 	}
 }
