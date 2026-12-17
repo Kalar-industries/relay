@@ -677,6 +677,7 @@ impl Worker {
             self.snapshot.message = format!("Checking {done}/{total} · {skipped} disabled skipped");
             self.emit();
         }
+        self.record_history();
         self.report(
             format!(
                 "Checked {done} accounts · {skipped} disabled skipped. No generation requests sent."

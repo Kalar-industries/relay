@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::history::QuotaHistory;
 use super::providers;
 
 const MAX_FILE: u64 = 1 << 20;
@@ -30,6 +31,10 @@ impl Paths {
 
     pub fn settings(&self) -> PathBuf {
         self.data.join("relay.json")
+    }
+
+    pub fn history(&self) -> PathBuf {
+        self.data.join("quota-history.json")
     }
 }
 
@@ -279,6 +284,21 @@ pub fn update_settings(paths: &Paths, update: impl FnOnce(&mut Settings)) -> Res
     write_private(&paths.settings(), &raw, true)
 }
 
+/// Best effort: a missing, unreadable, or corrupt history starts empty.
+pub fn load_history(paths: &Paths) -> QuotaHistory {
+    read_private(&paths.history())
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_history(paths: &Paths, history: &QuotaHistory) -> Result<(), String> {
+    private_dir(&paths.data)?;
+    let raw = serde_json::to_vec(history).map_err(|e| e.to_string())?;
+    write_private(&paths.history(), &raw, true)
+}
+
 pub fn launcher_ready(path: &Path) -> Result<(), String> {
     let meta =
         fs::metadata(path).map_err(|_| format!("launcher not found at {}", path.display()))?;
@@ -449,6 +469,33 @@ mod tests {
         assert_eq!(prefs.extra["other"], 1);
         fs::set_permissions(paths.settings(), fs::Permissions::from_mode(0o644)).unwrap();
         assert!(update_settings(&paths, |s| s.theme = Theme::Dark).is_err());
+        fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn quota_history_saves_privately_and_loads_best_effort() {
+        let paths = temp_paths("history");
+        fs::create_dir_all(paths.data.parent().unwrap()).unwrap();
+        assert_eq!(load_history(&paths), QuotaHistory::default());
+        let point = super::super::history::QuotaPoint {
+            at: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            provider: "claude".into(),
+            pool: String::new(),
+            account: "work.json".into(),
+            used_percent: 42.,
+            resets_at: chrono::DateTime::from_timestamp(1_800_100_000, 0).unwrap(),
+        };
+        let history = QuotaHistory::from(vec![point]);
+        save_history(&paths, &history).unwrap();
+        assert_eq!(mode(&paths.history()), 0o600);
+        assert_eq!(load_history(&paths), history);
+        save_history(&paths, &history).unwrap();
+        assert_eq!(fs::read_dir(&paths.data).unwrap().count(), 1);
+        fs::write(paths.history(), b"not json").unwrap();
+        assert_eq!(load_history(&paths), QuotaHistory::default());
+        write_private(&paths.history(), b"[]", true).unwrap();
+        fs::set_permissions(paths.history(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load_history(&paths), QuotaHistory::default());
         fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
     }
 

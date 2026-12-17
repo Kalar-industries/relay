@@ -7,6 +7,8 @@ mod edit;
 mod files;
 pub use files::Theme;
 mod health;
+mod history;
+pub use history::{QuotaHistory, QuotaPoint};
 mod login;
 mod priority;
 mod providers;
@@ -40,6 +42,11 @@ pub use health::{Availability, Check, Health, Unknown, short_time};
 pub use priority::Provider;
 pub use providers::{
     DisabledReason, Edit, Endpoint, GroupDraft, KeyDraft, Kind, ModelAccess, ProviderGroup, Secret,
+};
+#[cfg(test)]
+pub use {
+    health::{AuthFailure, Usage},
+    priority::{NamedWindow, Window},
 };
 
 pub const PORT: u16 = 18327;
@@ -103,6 +110,7 @@ pub struct Snapshot {
     pub activity_error: Option<String>,
     pub checks: HashMap<String, String>,
     pub credits: HashMap<String, Credits>,
+    pub quota_history: QuotaHistory,
     pub demo: bool,
     pub port: u16,
     pub running: bool,
@@ -315,6 +323,7 @@ impl Worker {
             port: paths.as_ref().map_or(PORT, |p| p.port),
             automatic: prefs.automatic,
             theme: prefs.theme,
+            quota_history: paths.as_ref().map(files::load_history).unwrap_or_default(),
             message: "Stopped".into(),
             ..Snapshot::default()
         };
@@ -337,6 +346,17 @@ impl Worker {
     fn emit(&mut self) {
         if self.out.send(self.snapshot.clone()).is_err() {
             self.connected = false;
+        }
+    }
+
+    fn record_history(&mut self) {
+        if self
+            .snapshot
+            .quota_history
+            .record_accounts(&self.snapshot.accounts, Utc::now())
+            && let Ok(paths) = &self.paths
+        {
+            let _ = files::save_history(paths, &self.snapshot.quota_history);
         }
     }
 
@@ -683,6 +703,7 @@ impl Worker {
                 a
             })
             .collect();
+        self.record_history();
         self.poll_activity().await;
         if notes.is_empty() {
             notes.push("Running".into());

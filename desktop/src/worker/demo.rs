@@ -9,7 +9,10 @@ use super::api::{AuthFile, AuthStatus};
 use super::health::{Probe, ProbeError};
 use super::priority::{self, NamedWindow, Plan, Provider, Window};
 use super::providers::{Catalog, ModelAccess};
-use super::{Account, Channels, Command, Edit, Edited, PORT, STALE, STOP_TO_SAVE, Snapshot, edit};
+use super::{
+    Account, Channels, Command, Edit, Edited, PORT, QuotaHistory, QuotaPoint, STALE, STOP_TO_SAVE,
+    Snapshot, edit,
+};
 
 const CLAUDE_MODELS: [&str; 3] = ["claude-haiku-4-5", "claude-opus-4-5", "claude-sonnet-4-5"];
 const CODEX_MODELS: [&str; 3] = ["gpt-5", "gpt-5-codex", "gpt-5-mini"];
@@ -161,6 +164,32 @@ fn sample_accounts(started: chrono::DateTime<Utc>) -> (Vec<AuthFile>, HashMap<St
     (files, probes)
 }
 
+/// Six hours of weekly quota readings that end at the current usage. Codex
+/// burns fast enough to run dry before its next restock; Claude keeps pace.
+fn sample_history(accounts: &[Account], now: chrono::DateTime<Utc>) -> QuotaHistory {
+    let mut latest = QuotaHistory::default();
+    latest.record_accounts(accounts, now);
+    let per_hour = |p: &QuotaPoint| match (p.account.as_str(), p.pool.as_str()) {
+        ("claude-work.json", _) => 0.5,
+        ("codex-night.json", _) => 2.4,
+        (_, "Gemini") => 0.4,
+        (_, "Claude & GPT") => 0.7,
+        _ => 0.,
+    };
+    latest
+        .points()
+        .iter()
+        .flat_map(|p| {
+            (0..=24).map(move |step| QuotaPoint {
+                at: p.at - Duration::minutes(15 * step),
+                used_percent: (p.used_percent - per_hour(p) * step as f64 / 4.).max(0.),
+                ..p.clone()
+            })
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
 struct Demo {
     doc: Value,
     catalog: Catalog,
@@ -201,6 +230,7 @@ impl Demo {
         demo.reload();
         let notes = demo.rebalance();
         demo.refresh(notes);
+        demo.snapshot.quota_history = sample_history(&demo.snapshot.accounts, started);
         demo
     }
 

@@ -1,6 +1,7 @@
 use crate::{
     Relay,
     accounts::{Entry, ResetState, countdown, percent, provider_glyph, provider_title},
+    runway::{self, Outcome, PaceSource, Runway},
     ui::*,
     worker::{Account, Availability, Check, Provider, Snapshot, short_time},
 };
@@ -344,6 +345,7 @@ impl Relay {
                 ))
             })
             .when_some(expiring_panel(&self.state, now, cx), |d, p| d.child(p))
+            .when_some(runway_panel(&self.state, now, cx), |d, p| d.child(p))
             .child(panel().child(first.border_t_0()).children(rows))
     }
 
@@ -437,6 +439,7 @@ fn expiring_panel(state: &Snapshot, now: DateTime<Utc>, cx: &Context<Relay>) -> 
 fn expiring_card(item: ExpiringAccount, now: DateTime<Utc>, cx: &Context<Relay>) -> Stateful<Div> {
     let burn = item.urgency == Urgency::BurnFast;
     let driver = &item.driver;
+    let week_left = hours_until(driver.resets_at, now) / 168.;
     let left = match &driver.scope {
         None => format!("{}% left", percent(driver.remaining_pct)),
         Some(name) => format!("{name} · {}% left", percent(driver.remaining_pct)),
@@ -477,12 +480,38 @@ fn expiring_card(item: ExpiringAccount, now: DateTime<Utc>, cx: &Context<Relay>)
                 .child(
                     div()
                         .flex_1()
-                        .h(px(7.))
-                        .rounded_full()
-                        .bg(paint(if burn { RED } else { AMBER }))
-                        .child(div().h_full().rounded_full().bg(paint(TRACK)).w(relative(
-                            (1. - driver.remaining_pct / 100.).clamp(0., 1.) as f32,
-                        ))),
+                        .relative()
+                        .h(px(14.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(8.))
+                                .rounded_full()
+                                .bg(paint(LINE))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(paint(if burn { RED } else { AMBER }))
+                                        .w(relative(
+                                            (driver.remaining_pct / 100.).clamp(0., 1.) as f32
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(relative(week_left.clamp(0.02, 0.98) as f32))
+                                .ml(px(-1.))
+                                .w(px(2.))
+                                .h(px(14.))
+                                .rounded_full()
+                                .bg(paint(INK)),
+                        ),
                 )
                 .child(
                     row()
@@ -497,8 +526,9 @@ fn expiring_card(item: ExpiringAccount, now: DateTime<Utc>, cx: &Context<Relay>)
                 .flex_wrap()
                 .child(label(
                     format!(
-                        "Resets {} · needs ~{:.1}%/hr",
+                        "Resets {} · {}% of week left · needs ~{:.1}%/hr",
                         short_time(driver.resets_at),
+                        percent((week_left * 100.).clamp(0., 100.).round()),
                         driver.burn_per_hour(now)
                     ),
                     12.,
@@ -514,9 +544,302 @@ fn expiring_card(item: ExpiringAccount, now: DateTime<Utc>, cx: &Context<Relay>)
         )
 }
 
+fn runway_panel(state: &Snapshot, now: DateTime<Utc>, cx: &Context<Relay>) -> Option<Div> {
+    let runways = runway::forecast(state, now);
+    if runways.is_empty() {
+        return None;
+    }
+    let gaps = runways.iter().filter(|r| gap_this_week(r)).count();
+    let tight = runways
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.outcome,
+                Outcome::GapAhead {
+                    within_week: false,
+                    ..
+                }
+            )
+        })
+        .count();
+    let summary = match (gaps, tight) {
+        (1, _) => chip("1 gap ahead", Tone::Bad),
+        (n @ 2.., _) => chip(format!("{n} gaps ahead"), Tone::Bad),
+        (0, n @ 1..) => chip(format!("{n} tight"), Tone::Warn),
+        (0, 0) => chip("All covered", Tone::Good),
+    };
+    Some(
+        panel().child(
+            section()
+                .border_t_0()
+                .child(
+                    row()
+                        .flex_wrap()
+                        .child(bold("Subscription runway", 15., INK))
+                        .child(summary)
+                        .child(div().flex_1())
+                        .child(label("7-day stacked forecast", 12., MUTED)),
+                )
+                .children(runways.into_iter().map(|r| runway_card(r, now, cx))),
+        ),
+    )
+}
+
+fn gap_this_week(r: &Runway) -> bool {
+    matches!(
+        r.outcome,
+        Outcome::OutNow { .. }
+            | Outcome::GapAhead {
+                within_week: true,
+                ..
+            }
+    )
+}
+
+fn runway_title(r: &Runway) -> String {
+    match (r.provider, r.pool.as_str()) {
+        (Provider::Antigravity, "") => "Gemini".into(),
+        (Provider::Antigravity, pool) => format!("Gemini · {pool}"),
+        (provider, _) => provider_title(provider.name()),
+    }
+}
+
+fn runway_status(r: &Runway, now: DateTime<Utc>) -> Div {
+    match &r.outcome {
+        Outcome::OutNow { .. } => chip("Out now", Tone::Bad),
+        Outcome::GapAhead {
+            out_at,
+            within_week: true,
+            ..
+        } => chip(
+            format!("Gap in {}", countdown(*out_at, now)),
+            if *out_at <= now + chrono::Duration::hours(24) {
+                Tone::Bad
+            } else {
+                Tone::Warn
+            },
+        ),
+        Outcome::GapAhead { .. } => chip("Tight", Tone::Warn),
+        Outcome::Covered { .. } => chip("Covered", Tone::Good),
+        Outcome::Idle { .. } => chip("Idle", Tone::Quiet),
+        Outcome::Unchecked => chip("Not checked", Tone::Quiet),
+    }
+}
+
+/// The verdict as a lead phrase and its details.
+fn runway_verdict(r: &Runway, now: DateTime<Utc>) -> (String, String) {
+    let pace = r.pace.map_or_else(String::new, |p| {
+        format!(
+            "~{:.1}%/hr ({})",
+            p.per_hour,
+            match p.source {
+                PaceSource::Recent => "recent",
+                PaceSource::CycleAvg => "cycle avg",
+            }
+        )
+    });
+    let banked = match r.banked_resets {
+        0 => String::new(),
+        1 => " · 1 banked reset".into(),
+        n => format!(" · {n} banked resets"),
+    };
+    match &r.outcome {
+        Outcome::OutNow {
+            back_at,
+            restock_account,
+        } => (
+            "Out now".into(),
+            format!(
+                "· back in {} ({} when {restock_account} resets){banked}",
+                countdown(*back_at, now),
+                short_time(*back_at)
+            ),
+        ),
+        Outcome::GapAhead {
+            out_at,
+            back_at,
+            restock_account,
+            within_week: true,
+        } => (
+            format!("Runs out in {}", countdown(*out_at, now)),
+            format!(
+                "({}) · gap {} · back {} ({restock_account} resets){banked}",
+                short_time(*out_at),
+                countdown(*back_at, *out_at),
+                short_time(*back_at)
+            ),
+        ),
+        Outcome::GapAhead {
+            out_at,
+            restock_account,
+            ..
+        } => (
+            "Lasts 7d".into(),
+            format!(
+                "· runs out in {} at {pace} · back when {restock_account} resets{banked}",
+                countdown(*out_at, now)
+            ),
+        ),
+        Outcome::Covered {
+            next_restock_at,
+            next_restock_account,
+            sustainable_per_hour,
+        } => (
+            format!("Covered at {pace}"),
+            format!(
+                "· stack capacity {sustainable_per_hour:.1}%/hr · next restock {next_restock_account} in {}",
+                countdown(*next_restock_at, now)
+            ),
+        ),
+        Outcome::Idle {
+            next_restock_at,
+            next_restock_account,
+        } => (
+            "No burn yet".into(),
+            format!(
+                "· next restock {next_restock_account} in {}",
+                countdown(*next_restock_at, now)
+            ),
+        ),
+        Outcome::Unchecked => (
+            "Check accounts to forecast stacked runway".into(),
+            String::new(),
+        ),
+    }
+}
+
+fn runway_bar(r: &Runway) -> Div {
+    let usable = if matches!(r.outcome, Outcome::OutNow { .. } | Outcome::GapAhead { .. }) {
+        VIOLET
+    } else {
+        GREEN
+    };
+    div()
+        .relative()
+        .h(px(16.))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(10.))
+                .rounded_full()
+                .bg(paint(LINE))
+                .overflow_hidden()
+                .children(r.segments.iter().map(|s| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .left(relative(s.start_frac))
+                        .w(relative(s.end_frac - s.start_frac))
+                        .bg(paint(if s.blocked { RED } else { usable }))
+                        .when(s.start_frac <= 0., |d| d.rounded_l_full())
+                        .when(s.end_frac >= 1., |d| d.rounded_r_full())
+                })),
+        )
+        .children(r.ticks.iter().map(|t| {
+            div()
+                .absolute()
+                .top_0()
+                .left(relative(t.frac.clamp(0.005, 0.995)))
+                .ml(px(-1.))
+                .w(px(2.))
+                .h(px(16.))
+                .rounded_full()
+                .bg(paint(if t.ends_gap { GREEN } else { INK }))
+                .when(!t.ends_gap, |d| d.opacity(0.6))
+        }))
+}
+
+fn runway_scale() -> Div {
+    div()
+        .relative()
+        .h(px(14.))
+        .child(label("Now", 11., MUTED).absolute().left_0())
+        .child(
+            label("+3d", 11., MUTED)
+                .absolute()
+                .left(relative(3. / 7.))
+                .ml(px(-9.)),
+        )
+        .child(label("+7d", 11., MUTED).absolute().right_0())
+}
+
+fn runway_card(r: Runway, now: DateTime<Utc>, cx: &Context<Relay>) -> Stateful<Div> {
+    let border = match &r.outcome {
+        Outcome::OutNow { .. } => RED,
+        Outcome::GapAhead {
+            out_at,
+            within_week: true,
+            ..
+        } if *out_at <= now + chrono::Duration::hours(24) => RED,
+        Outcome::GapAhead {
+            within_week: true, ..
+        } => AMBER,
+        _ => LINE,
+    };
+    let mut stacked = format!(
+        "{} stacked · {}% left",
+        r.stacked_count,
+        percent(r.total_remaining_pct)
+    );
+    if r.unknown_count > 0 {
+        stacked += &format!(" · +{} unchecked", r.unknown_count);
+    }
+    let (lead, detail) = runway_verdict(&r, now);
+    let key = r.click_key.clone();
+    stack()
+        .id(SharedString::from(format!(
+            "runway:{}:{}",
+            r.provider.name(),
+            r.pool
+        )))
+        .bg(paint(SOFT))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(paint(border))
+        .px(px(14.))
+        .py(px(12.))
+        .gap(px(8.))
+        .when_some(key, |d, key| {
+            d.tab_index(0)
+                .cursor_pointer()
+                .hover(|s| s.bg(paint(CARD_HOVER)))
+                .focus(|s| s.border_color(paint(VIOLET)))
+                .on_click(cx.listener(move |v, _, window, cx| v.open_account(&key, window, cx)))
+        })
+        .child(
+            row()
+                .flex_wrap()
+                .child(provider_glyph(r.provider))
+                .child(bold(runway_title(&r), 14., INK).truncate())
+                .child(label(stacked, 12., MUTED))
+                .child(div().flex_1())
+                .child(runway_status(&r, now)),
+        )
+        .when(r.outcome != Outcome::Unchecked, |d| {
+            d.child(
+                stack()
+                    .gap(px(2.))
+                    .child(runway_bar(&r))
+                    .child(runway_scale()),
+            )
+        })
+        .child(
+            row()
+                .flex_wrap()
+                .gap(px(4.))
+                .child(bold(lead, 12., INK))
+                .when(!detail.is_empty(), |d| d.child(label(detail, 12., MUTED))),
+        )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ExpiringReport, RoutingRole, Urgency, classify};
+    use super::{ExpiringReport, RoutingRole, Urgency, classify, runway_title, runway_verdict};
+    use crate::runway::{Outcome, forecast};
     use crate::worker::{Account, Snapshot};
     use chrono::{DateTime, Duration, Utc};
 
@@ -722,5 +1045,81 @@ mod tests {
             ExpiringReport::build(&state, now),
             ExpiringReport::default()
         );
+    }
+
+    #[test]
+    fn demo_runway_shows_codex_running_dry_while_claude_and_gemini_keep_pace() {
+        let now = Utc::now();
+        let state = demo();
+        let runways = forecast(&state, now);
+        let seen: Vec<_> = runways
+            .iter()
+            .map(|r| {
+                (
+                    runway_title(r),
+                    match r.outcome {
+                        Outcome::OutNow { .. } => "out",
+                        Outcome::GapAhead {
+                            within_week: true, ..
+                        } => "gap",
+                        Outcome::GapAhead { .. } => "tight",
+                        Outcome::Covered { .. } => "covered",
+                        Outcome::Idle { .. } => "idle",
+                        Outcome::Unchecked => "unchecked",
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Claude".to_string(), "covered"),
+                ("Codex".to_string(), "gap"),
+                ("Gemini · Gemini".to_string(), "covered"),
+                ("Gemini · Claude & GPT".to_string(), "tight"),
+            ]
+        );
+        let codex = &runways[1];
+        assert_eq!(
+            (codex.stacked_count, codex.known_count, codex.unknown_count),
+            (3, 2, 1)
+        );
+        assert_eq!(codex.banked_resets, 6);
+        let Outcome::GapAhead {
+            out_at,
+            back_at,
+            ref restock_account,
+            ..
+        } = codex.outcome
+        else {
+            unreachable!()
+        };
+        assert_eq!(restock_account, "dev@example.com");
+        assert!(out_at < now + Duration::hours(12) && back_at > now + Duration::hours(24));
+        assert_eq!(codex.click_key.as_deref(), Some("oauth:codex-dev.json"));
+        assert!(codex.segments.iter().any(|s| s.blocked));
+        assert!(codex.ticks.iter().any(|t| t.ends_gap));
+        let (lead, detail) = runway_verdict(codex, now);
+        assert!(lead.starts_with("Runs out in "), "{lead}");
+        assert!(
+            detail.contains(" · gap ")
+                && detail.ends_with("(dev@example.com resets) · 6 banked resets"),
+            "{detail}"
+        );
+
+        let (lead, detail) = runway_verdict(&runways[0], now);
+        assert_eq!(lead, "Covered at ~0.5%/hr (recent)");
+        assert!(detail.starts_with("· stack capacity "), "{detail}");
+        assert!(!detail.contains("banked"));
+    }
+
+    #[test]
+    fn stopped_proxy_or_no_accounts_hide_the_runway() {
+        let mut state = demo();
+        state.running = false;
+        assert!(forecast(&state, Utc::now()).is_empty());
+        let mut state = demo();
+        state.accounts.clear();
+        assert!(forecast(&state, Utc::now()).is_empty());
     }
 }
