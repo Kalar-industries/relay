@@ -343,8 +343,8 @@ func TestSwitchRulesRestoreCredentialOverridesAndRejectDrift(t *testing.T) {
 	}
 }
 
-func TestAntigravityProbeReadsQuotaWithCachedAICodeToken(t *testing.T) {
-	const quota = `{"quotaSummary":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","refreshWindowLabel":"weekly","remainingFraction":1,"resetTime":"2026-12-24T18:38:00Z"}]}]}}`
+func TestAntigravityProbeReadsQuotaSummaryAndFallsBackToUserinfo(t *testing.T) {
+	const quota = `{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.84,"resetTime":"2026-12-19T21:52:34Z"}]}]}`
 	manager := auth.NewManager(nil, nil, nil)
 	register := func(id string, metadata map[string]any) *auth.Auth {
 		a, err := manager.Register(context.Background(), &auth.Auth{ID: id, FileName: id, Provider: "antigravity", Metadata: metadata})
@@ -354,38 +354,36 @@ func TestAntigravityProbeReadsQuotaWithCachedAICodeToken(t *testing.T) {
 		a, _ = manager.GetByID(a.ID)
 		return a
 	}
-	fresh := register("fresh.json", map[string]any{"access_token": "access-fresh", "refresh_token": "refresh-fresh"})
-	revoked := register("revoked.json", map[string]any{"access_token": "access-revoked", "refresh_token": "refresh-revoked"})
-	legacy := register("legacy.json", map[string]any{"access_token": "access-legacy", "refresh_token": "refresh-legacy"})
-	bare := register("bare.json", map[string]any{"access_token": "access-bare"})
+	fresh := register("fresh.json", map[string]any{"access_token": "access-fresh", "project_id": "aicode-consumers"})
+	revoked := register("revoked.json", map[string]any{"access_token": "access-revoked"})
+	fallback := register("fallback.json", map[string]any{"access_token": "access-fallback"})
 	calls := map[string]int{}
 	reply := func(status int, body string) (*http.Response, error) {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
 	}
 	f := &featureAPI{manager: manager, http: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.String() {
-		case googleTokenURL:
-			if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" || r.ParseForm() != nil {
-				t.Fatal("bad token request")
+		case antigravityQuotaURL:
+			if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("User-Agent") != sdkauth.AntigravityUserAgent() {
+				t.Fatal("bad quota request", r.Method, r.Header)
 			}
-			if r.PostForm.Get("client_id") != antigravityClientID || r.PostForm.Get("grant_type") != "refresh_token" || r.PostForm.Get("scope") != aicodeScope {
-				t.Fatal("bad token form", r.PostForm)
+			raw, _ := io.ReadAll(r.Body)
+			authz := r.Header.Get("Authorization")
+			calls["quota:"+authz]++
+			switch authz {
+			case "Bearer access-fresh":
+				if string(raw) != `{"project":"aicode-consumers"}` {
+					t.Fatal("missing project in quota payload", string(raw))
+				}
+				return reply(200, quota)
+			case "Bearer access-revoked":
+				if string(raw) != `{}` {
+					t.Fatal("unexpected payload without project", string(raw))
+				}
+				return reply(401, `{"error":{"code":401}}`)
+			case "Bearer access-fallback":
+				return reply(503, `{"error":{"code":503}}`)
 			}
-			refresh := r.PostForm.Get("refresh_token")
-			calls["token:"+refresh]++
-			switch refresh {
-			case "refresh-fresh":
-				return reply(200, `{"access_token":"aicode-fresh","expires_in":3599,"scope":"`+aicodeScope+`"}`)
-			case "refresh-revoked":
-				return reply(400, `{"error":"invalid_grant"}`)
-			}
-			return reply(200, `{"access_token":"wide","expires_in":3599,"scope":"https://www.googleapis.com/auth/cloud-platform"}`)
-		case aicodeQuotaURL:
-			calls["quota"]++
-			if r.Header.Get("Authorization") != "Bearer aicode-fresh" || r.Header.Get("User-Agent") != sdkauth.AntigravityUserAgent() {
-				t.Fatal("bad quota request", r.Header)
-			}
-			return reply(200, quota)
 		case usageURL(fresh):
 			calls["userinfo:"+r.Header.Get("Authorization")]++
 			return reply(200, `{"email":"user@example.com"}`)
@@ -408,23 +406,16 @@ func TestAntigravityProbeReadsQuotaWithCachedAICodeToken(t *testing.T) {
 		}
 		return out.Status, string(out.Body)
 	}
-	for range 2 {
-		if status, body := probe(fresh); status != 200 || body != quota {
-			t.Fatal(status, body)
-		}
-	}
-	if calls["token:refresh-fresh"] != 1 || calls["quota"] != 2 {
-		t.Fatal("aicode token not reused", calls)
+	if status, body := probe(fresh); status != 200 || body != quota {
+		t.Fatal(status, body)
 	}
 	if status, _ := probe(revoked); status != 401 || calls["userinfo:Bearer access-revoked"] != 0 {
-		t.Fatal("revoked grant was not a sign-in failure", status, calls)
+		t.Fatal("revoked token did not stop at 401", status, calls)
 	}
-	for _, a := range []*auth.Auth{legacy, bare} {
-		if status, body := probe(a); status != 200 || !strings.Contains(body, "user@example.com") {
-			t.Fatal(a.ID, status, body)
-		}
+	if status, body := probe(fallback); status != 200 || !strings.Contains(body, "user@example.com") {
+		t.Fatal(status, body)
 	}
-	if calls["userinfo:Bearer access-legacy"] != 1 || calls["userinfo:Bearer access-bare"] != 1 || calls["quota"] != 2 {
+	if calls["userinfo:Bearer access-fallback"] != 1 {
 		t.Fatal("fallback did not check sign-in", calls)
 	}
 }

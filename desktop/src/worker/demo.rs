@@ -106,16 +106,16 @@ fn window(used: f64, days: i64) -> Window {
 
 fn gemini_quota(started: chrono::DateTime<Utc>) -> Value {
     let at = |offset: Duration| (started + offset).to_rfc3339();
-    json!({"quotaSummary": {"groups": [
+    json!({"groups": [
         {"displayName": "Gemini Models", "buckets": [
-            {"bucketId": "gemini-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 0.85, "resetTime": at(Duration::days(5) + Duration::hours(6))},
-            {"bucketId": "gemini-5h", "refreshWindowLabel": "5h", "remainingFraction": 1}
+            {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.85, "resetTime": at(Duration::days(5) + Duration::hours(6))},
+            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1}
         ]},
         {"displayName": "Claude and GPT models", "buckets": [
-            {"bucketId": "3p-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 0.5, "resetTime": at(Duration::days(2) + Duration::hours(12))},
-            {"bucketId": "3p-5h", "refreshWindowLabel": "5h", "remainingFraction": 1}
+            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.5, "resetTime": at(Duration::days(2) + Duration::hours(12))},
+            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}
         ]}
-    ]}})
+    ]})
 }
 
 fn sample_accounts(started: chrono::DateTime<Utc>) -> (Vec<AuthFile>, HashMap<String, Probe>) {

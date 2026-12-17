@@ -166,8 +166,9 @@ impl Provider {
 }
 
 fn antigravity_groups(data: &Value, now: DateTime<Utc>) -> Vec<QuotaGroup> {
-    data["quotaSummary"]["groups"]
+    data["groups"]
         .as_array()
+        .or_else(|| data["quotaSummary"]["groups"].as_array())
         .into_iter()
         .flatten()
         .filter_map(|group| {
@@ -189,7 +190,9 @@ fn antigravity_groups(data: &Value, now: DateTime<Utc>) -> Vec<QuotaGroup> {
 }
 
 fn antigravity_window(bucket: &Value, now: DateTime<Utc>) -> Option<GroupWindow> {
-    let span = bucket["refreshWindowLabel"].as_str().unwrap_or_default();
+    let span = first(bucket, &["window", "refreshWindowLabel"])
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let (label, seconds) = ANTIGRAVITY_SPANS
         .iter()
         .find(|(key, ..)| *key == span)
@@ -868,16 +871,16 @@ mod tests {
     }
 
     fn live_quota() -> Value {
-        json!({"quotaSummary": {"groups": [
-            {"displayName": "Gemini Models", "description": "Models within this group: Gemini Flash, Gemini Pro", "buckets": [
-                {"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "refreshWindowLabel": "weekly", "remainingFraction": 1, "resetTime": "2026-12-19T18:38:00Z"},
-                {"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "refreshWindowLabel": "5h", "remainingFraction": 1, "resetTime": "2026-12-13T15:38:00Z"}
+        json!({"groups": [
+            {"displayName": "Gemini Models", "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen", "buckets": [
+                {"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0.84, "resetTime": "2026-12-19T18:38:00Z"},
+                {"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "remainingFraction": 0.91, "resetTime": "2026-12-13T15:38:00Z"}
             ]},
-            {"displayName": "Claude and GPT models", "description": "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS", "buckets": [
-                {"bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "refreshWindowLabel": "weekly", "remainingFraction": 0.5, "resetTime": "2026-12-16T00:00:00Z"},
-                {"bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining", "refreshWindowLabel": "5h", "remainingFraction": 1}
+            {"displayName": "Claude and GPT models", "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5", "buckets": [
+                {"bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0.5, "resetTime": "2026-12-16T00:00:00Z"},
+                {"bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "remainingFraction": 1}
             ]}
-        ]}})
+        ]})
     }
 
     #[test]
@@ -889,26 +892,34 @@ mod tests {
             resets_at,
         };
         let extra = Provider::Antigravity.additional_windows(&live_quota(), now());
+        assert_eq!(extra.groups.len(), 2);
+        assert_eq!(extra.groups[0].name, "Gemini Models");
+        assert_eq!(extra.groups[0].windows[0].label, "Weekly");
+        assert!((extra.groups[0].windows[0].used_percent - 16.).abs() < 1e-6);
         assert_eq!(
-            extra.groups,
-            [
-                QuotaGroup {
-                    name: "Gemini Models".into(),
-                    windows: vec![
-                        window("Weekly", 0., at("2026-12-19T18:38:00Z")),
-                        window("5h", 0., at("2026-12-13T15:38:00Z")),
-                    ],
-                },
-                QuotaGroup {
-                    name: "Claude and GPT models".into(),
-                    windows: vec![
-                        window("Weekly", 50., at("2026-12-16T00:00:00Z")),
-                        window("5h", 0., None),
-                    ],
-                },
-            ]
+            extra.groups[0].windows[0].resets_at,
+            at("2026-12-19T18:38:00Z")
         );
-        assert_eq!(names(&extra), [("Gemini", 0.), ("Claude & GPT", 50.)]);
+        assert_eq!(extra.groups[0].windows[1].label, "5h");
+        assert!((extra.groups[0].windows[1].used_percent - 9.).abs() < 1e-6);
+        assert_eq!(
+            extra.groups[0].windows[1].resets_at,
+            at("2026-12-13T15:38:00Z")
+        );
+        assert_eq!(
+            extra.groups[1],
+            QuotaGroup {
+                name: "Claude and GPT models".into(),
+                windows: vec![
+                    window("Weekly", 50., at("2026-12-16T00:00:00Z")),
+                    window("5h", 0., None),
+                ],
+            }
+        );
+        assert_eq!(extra.scoped[0].name, "Gemini");
+        assert!((extra.scoped[0].window.used_percent - 16.).abs() < 1e-6);
+        assert_eq!(extra.scoped[1].name, "Claude & GPT");
+        assert_eq!(extra.scoped[1].window.used_percent, 50.);
         assert_eq!(extra.five_hour, None);
         let weekly = Provider::Antigravity
             .weekly(&live_quota(), now())
@@ -917,6 +928,18 @@ mod tests {
         assert_eq!(
             (weekly.used_percent, weekly.resets_at),
             (50., at("2026-12-16T00:00:00Z").unwrap())
+        );
+        let wrapped = json!({"quotaSummary": {"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 1, "resetTime": "2026-12-19T18:38:00Z"}
+            ]}
+        ]}});
+        assert_eq!(
+            Provider::Antigravity
+                .additional_windows(&wrapped, now())
+                .groups[0]
+                .windows,
+            vec![window("Weekly", 0., at("2026-12-19T18:38:00Z"))]
         );
         assert_eq!(
             Provider::Antigravity.weekly(&json!({"email": "user@example.com"}), now()),
@@ -953,12 +976,15 @@ mod tests {
         let weekly = Provider::Antigravity.weekly(&data, now()).unwrap().unwrap();
         assert!(weekly.exhausted);
         let later = live_quota();
-        assert_eq!(
-            Provider::Antigravity
+        assert!(
+            (Provider::Antigravity
                 .weekly(&later, now() + Duration::days(4))
                 .unwrap()
-                .map(|w| w.used_percent),
-            Some(0.)
+                .unwrap()
+                .used_percent
+                - 16.)
+                .abs()
+                < 1e-6
         );
     }
 
