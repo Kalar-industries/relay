@@ -70,6 +70,23 @@ func TestCreditsRequireVerifiableProviderGrant(t *testing.T) {
 			t.Fatal("billing was treated as resets")
 		}
 	}
+	if list, known = decodeCredits("antigravity", []byte(claude), now); known || list != nil {
+		t.Fatal("antigravity parsed provider reset grants", list)
+	}
+}
+
+func TestAntigravitySignInCheckUsesBearerOnly(t *testing.T) {
+	a := &auth.Auth{Provider: "antigravity", Metadata: map[string]any{"access_token": "test-only"}}
+	h, err := oauthHeaders(a)
+	if err != nil || len(h) != 1 || h.Get("Authorization") != "Bearer test-only" {
+		t.Fatal(h, err)
+	}
+	if usageURL(a) != "https://www.googleapis.com/oauth2/v2/userinfo?alt=json" {
+		t.Fatal(usageURL(a))
+	}
+	if r := creditResponse(a, nil, false); r["known"] != false || r["redeemable"] != false {
+		t.Fatal(r)
+	}
 }
 
 func TestClaudeResetAvailability(t *testing.T) {

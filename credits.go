@@ -28,7 +28,8 @@ type resetCredit struct {
 
 func decodeCredits(provider string, raw []byte, now time.Time) ([]resetCredit, bool) {
 	result := make([]resetCredit, 0)
-	if provider == "codex" {
+	switch provider {
+	case "codex":
 		var data struct {
 			Credits *[]struct {
 				ID      string `json:"id"`
@@ -46,7 +47,7 @@ func decodeCredits(provider string, raw []byte, now time.Time) ([]resetCredit, b
 				result = append(result, resetCredit{ID: v.ID, Label: "Codex rate limits reset", Count: 1, Expires: v.Expires})
 			}
 		}
-	} else {
+	case "claude":
 		var data struct {
 			Block *struct {
 				Eligible *bool `json:"eligible"`
@@ -97,6 +98,8 @@ func decodeCredits(provider string, raw []byte, now time.Time) ([]resetCredit, b
 			}
 			result = append(result, resetCredit{ID: v.ID, Label: label, Count: *v.Count, Expires: expiry})
 		}
+	default:
+		return nil, false
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Expires < result[j].Expires })
 	return result, true

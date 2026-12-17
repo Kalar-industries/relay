@@ -224,14 +224,18 @@ func oauthHeaders(a *auth.Auth) (http.Header, error) {
 			return nil, errors.New("account identity unavailable")
 		}
 		h.Set("chatgpt-account-id", account)
+	case "antigravity":
 	default:
 		return nil, errors.New("unsupported account")
 	}
 	return h, nil
 }
 func usageURL(a *auth.Auth) string {
-	if a.Provider == "claude" {
+	switch a.Provider {
+	case "claude":
 		return "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
+	case "antigravity":
+		return "https://www.googleapis.com/oauth2/v2/userinfo?alt=json"
 	}
 	return "https://chatgpt.com/backend-api/wham/usage"
 }
@@ -288,9 +292,10 @@ func (f *featureAPI) probe(c *gin.Context) {
 	if apiKey == "" && status == http.StatusOK {
 		var credits []resetCredit
 		var known bool
-		if a.Provider == "claude" {
+		switch a.Provider {
+		case "claude":
 			credits, known = accountCredits(a, raw)
-		} else if a.Provider == "codex" {
+		case "codex":
 			credits, known = f.readCredits(c, a)
 		}
 		result["resets"] = creditResponse(a, credits, known)

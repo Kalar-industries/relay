@@ -328,38 +328,43 @@ func (f *fixture) login(t *testing.T, path string) *attempt {
 }
 
 func TestOAuthCallbackValidatesStateAndDispatchesOnce(t *testing.T) {
-	f := newFixture(t, []string{clientKey}, time.Minute)
-	if got := f.serve(http.MethodGet, "/v0/management/codex-auth-url", "Authorization", "Bearer "+clientKey).Code; got != 401 {
-		t.Fatalf("client key started login: %d", got)
-	}
-	a := f.login(t, "/v0/management/codex-auth-url")
-	_, port, _ := net.SplitHostPort(a.addr)
-	for _, bad := range []string{
-		"/auth/callback?state=wrong&code=x",
-		"/auth/callback?state=" + a.state,
-		"/auth/callback?state=" + a.state + "&code=x&error=y",
-		"/auth/callback?state=" + a.state + "&state=" + a.state + "&code=x",
-		"/callback?state=" + a.state + "&code=x",
-	} {
-		if got := get(t, a, bad); got != 400 {
-			t.Errorf("%s = %d", bad, got)
+	for _, path := range []string{"/v0/management/codex-auth-url", "/v0/management/antigravity-auth-url"} {
+		p := providers[path]
+		f := newFixture(t, []string{clientKey}, time.Minute)
+		if got := f.serve(http.MethodGet, path, "Authorization", "Bearer "+clientKey).Code; got != 401 {
+			t.Fatalf("client key started %s login: %d", p.name, got)
 		}
-	}
-	req, _ := http.NewRequest(http.MethodGet, "http://"+a.addr+"/auth/callback?state="+a.state+"&code=x", nil)
-	req.Host = "evil.example:" + port
-	if res, err := http.DefaultClient.Do(req); err != nil || res.StatusCode != 400 {
-		t.Errorf("foreign host accepted: %v %v", res, err)
-	}
-	if len(f.recorded()) != 0 {
-		t.Fatalf("invalid callbacks dispatched: %v", f.recorded())
-	}
-	if got := get(t, a, "/auth/callback?state="+a.state+"&code=secret-code"); got != 200 {
-		t.Fatalf("valid callback = %d", got)
-	}
-	closed(t, a.addr)
-	calls := f.recorded()
-	if len(calls) != 1 || calls[0]["provider"] != "codex" || calls[0]["state"] != a.state || calls[0]["code"] != "secret-code" {
-		t.Fatalf("dispatch %v", calls)
+		a := f.login(t, path)
+		_, port, _ := net.SplitHostPort(a.addr)
+		for _, bad := range []string{
+			p.path + "?state=wrong&code=x",
+			p.path + "?state=" + a.state,
+			p.path + "?state=" + a.state + "&code=x&error=y",
+			p.path + "?state=" + a.state + "&state=" + a.state + "&code=x",
+			"/callback?state=" + a.state + "&code=x",
+		} {
+			if got := get(t, a, bad); got != 400 {
+				t.Errorf("%s = %d", bad, got)
+			}
+		}
+		req, _ := http.NewRequest(http.MethodGet, "http://"+a.addr+p.path+"?state="+a.state+"&code=x", nil)
+		req.Host = "evil.example:" + port
+		if res, err := http.DefaultClient.Do(req); err != nil || res.StatusCode != 400 {
+			t.Errorf("foreign host accepted: %v %v", res, err)
+		}
+		if len(f.recorded()) != 0 {
+			t.Fatalf("invalid callbacks dispatched: %v", f.recorded())
+		}
+		if got := get(t, a, p.path+"?state="+a.state+"&code=secret-code"); got != 200 {
+			t.Fatalf("valid callback = %d", got)
+		}
+		closed(t, a.addr)
+		calls := f.recorded()
+		if len(calls) != 1 || calls[0]["provider"] != p.name || calls[0]["state"] != a.state || calls[0]["code"] != "secret-code" {
+			t.Fatalf("dispatch %v", calls)
+		}
+		f.cancel()
+		f.logins.wait()
 	}
 }
 
@@ -376,8 +381,9 @@ func TestOAuthAttemptsExpireReplaceAndShutDown(t *testing.T) {
 	first := f.login(t, "/v0/management/anthropic-auth-url")
 	second := f.login(t, "/v0/management/anthropic-auth-url")
 	other := f.login(t, "/v0/management/codex-auth-url")
+	gemini := f.login(t, "/v0/management/antigravity-auth-url")
 	closed(t, first.addr)
-	if first.state == second.state || f.attempt("anthropic") != second || f.attempt("codex") != other {
+	if first.state == second.state || f.attempt("anthropic") != second || f.attempt("codex") != other || f.attempt("antigravity") != gemini {
 		t.Fatal("second attempt did not replace the first for the same provider only")
 	}
 	if calls := f.recorded(); len(calls) != 1 || calls[0]["state"] != first.state || calls[0]["error"] != "cancelled" {
@@ -398,7 +404,8 @@ func TestOAuthAttemptsExpireReplaceAndShutDown(t *testing.T) {
 	f.logins.wait()
 	closed(t, second.addr)
 	closed(t, other.addr)
-	if f.attempt("anthropic") != nil || f.attempt("codex") != nil {
+	closed(t, gemini.addr)
+	if f.attempt("anthropic") != nil || f.attempt("codex") != nil || f.attempt("antigravity") != nil {
 		t.Error("attempts remain after shutdown")
 	}
 	if got := f.serve(http.MethodGet, "/v0/management/codex-auth-url", "Authorization", "Bearer "+adminKey).Code; got != 503 {

@@ -2,7 +2,7 @@ use crate::{
     Relay,
     accounts::{Entry, ResetState, countdown, percent, provider_glyph, provider_title},
     ui::*,
-    worker::{Account, Availability, Provider, Snapshot, short_time},
+    worker::{Account, Availability, Check, Provider, Snapshot, short_time},
 };
 use chrono::{DateTime, Utc};
 use gpui::{prelude::*, *};
@@ -139,7 +139,8 @@ fn hours_until(reset: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
 }
 
 fn watched(a: &Account) -> Option<Provider> {
-    Provider::parse(&a.provider).filter(|_| a.availability == Availability::Enabled)
+    Provider::parse(&a.provider)
+        .filter(|p| p.has_weekly_quota() && a.availability == Availability::Enabled)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -347,6 +348,17 @@ impl Relay {
     }
 
     fn quota_summary(&self, a: &Account, now: DateTime<Utc>) -> Div {
+        if !Provider::parse(&a.provider).is_some_and(Provider::has_weekly_quota) {
+            let status = match a.health.auth {
+                Check::Ok => "Signed in",
+                Check::Failed(_) => "Sign in again",
+                Check::Unknown(_) => "Not checked",
+            };
+            return row()
+                .flex_shrink_0()
+                .child(bold(status, 12., VIOLET))
+                .child(div().w(px(98.)));
+        }
         let quota = a
             .health
             .usage

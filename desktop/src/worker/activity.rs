@@ -616,21 +616,27 @@ impl Worker {
                             a.health.auth = health::Check::Ok;
                             a.additional = provider.additional_windows(&v["body"], now);
                             a.checked_at = Some(now);
-                            if let Ok(w) = provider.weekly(&v["body"], now) {
-                                a.health.usage = Some(health::Usage {
-                                    used_percent: w.used_percent,
-                                    resets_at: w.resets_at,
-                                });
-                                a.health.quota = if w.exhausted {
-                                    health::Check::Failed(health::QuotaFailure::Exhausted)
-                                } else {
-                                    health::Check::Ok
-                                };
-                            } else {
-                                a.health.usage = None;
-                                a.health.quota =
-                                    health::Check::Unknown(health::Unknown::Unrecognized);
-                            }
+                            (a.health.usage, a.health.quota) = match provider
+                                .weekly(&v["body"], now)
+                            {
+                                Ok(Some(w)) => (
+                                    Some(health::Usage {
+                                        used_percent: w.used_percent,
+                                        resets_at: w.resets_at,
+                                    }),
+                                    if w.exhausted {
+                                        health::Check::Failed(health::QuotaFailure::Exhausted)
+                                    } else {
+                                        health::Check::Ok
+                                    },
+                                ),
+                                Ok(None) => {
+                                    (None, health::Check::Unknown(health::Unknown::Unsupported))
+                                }
+                                Err(_) => {
+                                    (None, health::Check::Unknown(health::Unknown::Unrecognized))
+                                }
+                            };
                         }
                         "HTTP 200 · read-only check passed".to_string()
                     } else if code == 0 {
@@ -651,7 +657,15 @@ impl Worker {
                 a.health.usage = None;
                 a.additional = Default::default();
                 a.checked_at = Some(Utc::now());
-                a.health.quota = health::Check::Unknown(health::Unknown::Unreachable);
+                a.health.quota = health::Check::Unknown(
+                    if priority::Provider::parse(&a.provider)
+                        .is_some_and(priority::Provider::has_weekly_quota)
+                    {
+                        health::Unknown::Unreachable
+                    } else {
+                        health::Unknown::Unsupported
+                    },
+                );
                 if note.contains("HTTP 401") || note.contains("HTTP 403") {
                     a.health.auth = health::Check::Failed(health::AuthFailure::Rejected);
                 }

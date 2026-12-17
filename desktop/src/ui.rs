@@ -41,6 +41,7 @@ pub const TRACK: Swatch = Swatch(0xcacbd7, 0x545568);
 pub const KNOB: Swatch = Swatch(0xffffff, 0xffffff);
 pub const BRAND: Swatch = Swatch(0x6044d5, 0x7455dc);
 pub const CLAUDE: Swatch = Swatch(0xb84620, 0xff966f);
+pub const GEMINI: Swatch = Swatch(0x1a73e8, 0x6ea8fe);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tone {
@@ -163,6 +164,7 @@ pub fn glyph(name: &str, color: Swatch) -> Svg {
         "priority" => "M6 20V4m-4 4 4-4 4 4M18 4v16m-4-4 4 4 4-4",
         "Claude" => "M12 2v20M2 12h20M5 5l14 14M5 19 19 5M8 3l8 18M3 8l18 8M16 3 8 21M3 16 21 8",
         "Codex" => "M3 6l7 6-7 6M13 18h8",
+        "Gemini" => "M12 2l2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6z",
         "search" => "M16 16l5 5M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0",
         "plus" => "M12 5v14M5 12h14",
         "open" => "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
@@ -229,6 +231,7 @@ fn styled_button(
                 match icon {
                     "Claude" => CLAUDE,
                     "Codex" => VIOLET,
+                    "Gemini" => GEMINI,
                     _ => INK,
                 },
             ))

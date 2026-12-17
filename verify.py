@@ -186,15 +186,16 @@ with fixture([client]) as (root, process, port, settings):
         marker.encode() in f.read_bytes() for f in root.rglob("*") if f.is_file()
     )
     print("PASS failed prompt absent from files", status)
-    for provider, callback, route in [
-        ("anthropic", 54545, "/callback"),
-        ("codex", 1455, "/auth/callback"),
+    for provider, callback, route, url_part in [
+        ("anthropic", 54545, "/callback", "code_challenge="),
+        ("codex", 1455, "/auth/callback", "code_challenge="),
+        ("antigravity", 51121, "/oauth-callback", "https://accounts.google.com/o/oauth2/v2/auth?"),
     ]:
         path = f"/v0/management/{provider}-auth-url?is_webui=true"
         status, response_headers, body = request(port, path, management)
         assert status == 200, (provider, status)
         state = json.loads(body)["state"]
-        assert state and "code_challenge=" in json.loads(body)["url"]
+        assert state and url_part in json.loads(body)["url"]
         assert "no-store" in response_headers.get("Cache-Control", "")
         assert listeners(process) == base | {f"127.0.0.1:{callback}"}
         assert request(callback, route + "?state=wrong&error=access_denied")[0] == 400

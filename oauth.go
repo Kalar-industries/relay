@@ -22,8 +22,9 @@ type provider struct {
 }
 
 var providers = map[string]provider{
-	"/v0/management/anthropic-auth-url": {"anthropic", "54545", "/callback"},
-	"/v0/management/codex-auth-url":     {"codex", "1455", "/auth/callback"},
+	"/v0/management/anthropic-auth-url":   {"anthropic", "54545", "/callback"},
+	"/v0/management/codex-auth-url":       {"codex", "1455", "/auth/callback"},
+	"/v0/management/antigravity-auth-url": {"antigravity", "51121", "/oauth-callback"},
 }
 
 var oauthCallback = route{http.MethodPost, "/v0/management/oauth-callback"}

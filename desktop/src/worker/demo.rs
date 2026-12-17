@@ -6,13 +6,14 @@ use serde_json::{Value, json};
 
 use super::activity::{Activity, Client, Cooldown, Identity, Sample, Scope};
 use super::api::{AuthFile, AuthStatus};
-use super::health::ProbeError;
+use super::health::{Probe, ProbeError};
 use super::priority::{self, NamedWindow, Plan, Provider, Window};
 use super::providers::{Catalog, ModelAccess};
 use super::{Account, Channels, Command, Edit, Edited, PORT, STALE, STOP_TO_SAVE, Snapshot, edit};
 
 const CLAUDE_MODELS: [&str; 3] = ["claude-haiku-4-5", "claude-opus-4-5", "claude-sonnet-4-5"];
 const CODEX_MODELS: [&str; 3] = ["gpt-5", "gpt-5-codex", "gpt-5-mini"];
+const GEMINI_MODELS: [&str; 3] = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-pro-preview"];
 const RUNNING: &str = "Demo proxy running. Nothing listens on a port and no data leaves Relay.";
 const NO_COPY: &str = "The demo never copies keys. Real keys stay in the real app.";
 
@@ -103,7 +104,7 @@ fn window(used: f64, days: i64) -> Window {
     }
 }
 
-fn sample_accounts() -> (Vec<AuthFile>, HashMap<String, Result<Window, ProbeError>>) {
+fn sample_accounts() -> (Vec<AuthFile>, HashMap<String, Probe>) {
     let mut lab = account("claude-lab.json", "lab@example.com", "claude", 1);
     lab.status = AuthStatus::Error;
     let mut night = account("codex-night.json", "night@example.com", "codex", 3);
@@ -119,17 +120,24 @@ fn sample_accounts() -> (Vec<AuthFile>, HashMap<String, Result<Window, ProbeErro
         account("codex-team.json", "team@example.com", "codex", 4),
         night,
         backup,
+        account(
+            "antigravity-gemini.json",
+            "gemini@example.com",
+            "antigravity",
+            1,
+        ),
     ];
     let probes = HashMap::from([
-        ("claude-work.json".to_string(), Ok(window(42., 2))),
+        ("claude-work.json".to_string(), Ok(Some(window(42., 2)))),
         (
             "claude-personal.json".to_string(),
             Err(ProbeError::Status(401)),
         ),
-        ("claude-lab.json".to_string(), Ok(window(12., 4))),
-        ("codex-dev.json".to_string(), Ok(window(100., 1))),
+        ("claude-lab.json".to_string(), Ok(Some(window(12., 4)))),
+        ("codex-dev.json".to_string(), Ok(Some(window(100., 1)))),
         ("codex-team.json".to_string(), Err(ProbeError::Unreachable)),
-        ("codex-night.json".to_string(), Ok(window(81., 5))),
+        ("codex-night.json".to_string(), Ok(Some(window(81., 5)))),
+        ("antigravity-gemini.json".to_string(), Ok(None)),
     ]);
     (files, probes)
 }
@@ -138,7 +146,7 @@ struct Demo {
     doc: Value,
     catalog: Catalog,
     files: Vec<AuthFile>,
-    probes: HashMap<String, Result<Window, ProbeError>>,
+    probes: HashMap<String, Probe>,
     snapshot: Snapshot,
     added: usize,
     started: chrono::DateTime<Utc>,
@@ -248,10 +256,10 @@ impl Demo {
                     ];
                 }
             }
-            let catalog = if a.provider == "claude" {
-                CLAUDE_MODELS
-            } else {
-                CODEX_MODELS
+            let catalog = match a.provider.as_str() {
+                "claude" => CLAUDE_MODELS,
+                "antigravity" => GEMINI_MODELS,
+                _ => CODEX_MODELS,
             };
             let model_access: Vec<_> = catalog
                 .into_iter()
@@ -564,7 +572,10 @@ impl Demo {
                 self.added += 1;
                 let name = format!("{}-new-{}.json", provider.name(), self.added);
                 let label = format!("new{}@example.com", self.added);
-                self.probes.insert(name.clone(), Ok(window(0., 7)));
+                self.probes.insert(
+                    name.clone(),
+                    Ok(provider.has_weekly_quota().then(|| window(0., 7))),
+                );
                 self.files.push(account(&name, &label, provider.name(), 0));
                 self.refresh(vec![format!(
                     "Added sample {} account {label}. The demo never opens a browser.",
@@ -933,11 +944,20 @@ mod tests {
         assert_eq!(next(&snapshots).message, NO_COPY);
 
         commands.send(Command::Start).unwrap();
-        commands.send(Command::Login(Provider::Codex)).unwrap();
+        commands
+            .send(Command::Login(Provider::Antigravity))
+            .unwrap();
         next(&snapshots);
         let signed = next(&snapshots);
         assert!(signed.message.contains("never opens a browser"));
-        assert_eq!(signed.accounts.len(), 8);
+        assert_eq!(signed.accounts.len(), 9);
+        let gemini = signed
+            .accounts
+            .iter()
+            .find(|a| a.name == "antigravity-new-1.json")
+            .unwrap();
+        assert_eq!(gemini.health.headline(gemini.availability), "Ready");
+        assert_eq!(gemini.health.usage, None);
         drop(commands);
         handle.join().unwrap();
     }

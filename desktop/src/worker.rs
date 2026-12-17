@@ -32,13 +32,11 @@ use tokio::time::{MissedTickBehavior, interval_at, timeout};
 use api::{Api, ApiError, AuthFile};
 use child::Launcher;
 use files::Paths;
-use health::ProbeError;
-#[cfg(test)]
-use health::Unknown;
-use priority::{ApplyError, Plan, PriorityWriter, Window};
+use health::{Probe, ProbeError};
+use priority::{ApplyError, Plan, PriorityWriter};
 use providers::{Catalog, Rejected};
 
-pub use health::{Availability, Check, Health, short_time};
+pub use health::{Availability, Check, Health, Unknown, short_time};
 pub use priority::Provider;
 pub use providers::{
     DisabledReason, Edit, Endpoint, GroupDraft, KeyDraft, Kind, ModelAccess, ProviderGroup, Secret,
@@ -141,11 +139,7 @@ pub struct Account {
 }
 
 impl Account {
-    pub fn view(
-        file: &AuthFile,
-        probe: Option<&Result<Window, ProbeError>>,
-        now: DateTime<Utc>,
-    ) -> Account {
+    pub fn view(file: &AuthFile, probe: Option<&Probe>, now: DateTime<Utc>) -> Account {
         let (availability, health) = health::assess(file, probe);
         Account {
             index: file.auth_index.clone().unwrap_or_default(),
@@ -596,7 +590,7 @@ impl Worker {
             .await
             .map_err(|e| self.api_failed("Accounts", e))?;
         let now = Utc::now();
-        let mut usage: HashMap<String, Result<Window, ProbeError>> = HashMap::new();
+        let mut usage: HashMap<String, Probe> = HashMap::new();
         let mut extra_windows = HashMap::new();
         let mut credits = HashMap::new();
         for account in files.iter().filter(|f| !f.disabled) {
@@ -927,7 +921,7 @@ async fn probe(
     provider: Provider,
     account: &AuthFile,
     credits: &mut HashMap<String, Credits>,
-) -> Result<(Result<Window, ProbeError>, Option<CheckedQuota>), u16> {
+) -> Result<(Probe, Option<CheckedQuota>), u16> {
     let Some(index) = account.auth_index.as_deref() else {
         return Ok((Err(ProbeError::NoAuthIndex), None));
     };

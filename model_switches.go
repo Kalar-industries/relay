@@ -151,7 +151,7 @@ func sourceModels(a *auth.Auth, models []*cliproxy.ModelInfo) []string {
 }
 
 func (f *featureAPI) modelAccess(a *auth.Auth, sources []string) ([]modelAccess, accountSwitches) {
-	if a.Disabled || a.FileName == "" || a.Attributes["api_key"] != "" || (a.Provider != "claude" && a.Provider != "codex") || f.snap.switched[a.Provider] {
+	if a.Disabled || a.FileName == "" || a.Attributes["api_key"] != "" || !slices.Contains([]string{"claude", "codex", "antigravity"}, a.Provider) || f.snap.switched[a.Provider] {
 		return nil, accountSwitches{}
 	}
 	s, ok := switchesFor(a.Metadata, f.snap.cfg.OAuthExcludedModels[a.Provider])
@@ -189,7 +189,7 @@ func (f *featureAPI) changeModels(a *auth.Auth, in accountInput, targets []strin
 	if err != nil || json.Unmarshal(raw, &disk) != nil || disk["type"] != current.Provider || disk["disabled"] == true || f.snap.changed() {
 		return nil, false
 	}
-	for _, field := range []string{"account_id", "organization_uuid", "prefix", "access_token", "refresh_token"} {
+	for _, field := range []string{"account_id", "organization_uuid", "project_id", "prefix", "access_token", "refresh_token"} {
 		if value, _ := disk[field].(string); value != meta(current, field) {
 			return nil, false
 		}

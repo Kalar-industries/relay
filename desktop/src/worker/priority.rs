@@ -44,15 +44,17 @@ const CODEX_WINDOWS: [[&str; 3]; 2] = [
 pub enum Provider {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 2] = [Provider::Claude, Provider::Codex];
+    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Antigravity];
 
     pub fn parse(name: &str) -> Option<Provider> {
         match name {
             "claude" => Some(Provider::Claude),
             "codex" => Some(Provider::Codex),
+            "antigravity" => Some(Provider::Antigravity),
             _ => None,
         }
     }
@@ -61,7 +63,12 @@ impl Provider {
         match self {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
+            Provider::Antigravity => "antigravity",
         }
+    }
+
+    pub fn has_weekly_quota(self) -> bool {
+        !matches!(self, Self::Antigravity)
     }
 
     #[cfg(test)]
@@ -81,6 +88,7 @@ impl Provider {
                 }
                 _ => Err("no chatgpt_account_id"),
             },
+            Provider::Antigravity => Ok(vec![bearer]),
         }
     }
 
@@ -94,13 +102,15 @@ impl Provider {
                 five_hour: codex_five_hour(data, now).ok(),
                 scoped: codex_scoped(data, now),
             },
+            Self::Antigravity => AdditionalWindows::default(),
         }
     }
 
-    pub fn weekly(self, data: &Value, now: DateTime<Utc>) -> Result<Window, &'static str> {
+    pub fn weekly(self, data: &Value, now: DateTime<Utc>) -> Result<Option<Window>, &'static str> {
         match self {
-            Provider::Claude => claude_weekly(data, now),
-            Provider::Codex => codex_weekly(data, now),
+            Provider::Claude => claude_weekly(data, now).map(Some),
+            Provider::Codex => codex_weekly(data, now).map(Some),
+            Provider::Antigravity => Ok(None),
         }
     }
 }
@@ -410,8 +420,11 @@ pub enum Plan<'a> {
 pub fn plan<'a, E: std::fmt::Display>(
     provider: Provider,
     files: &'a [AuthFile],
-    usage: &HashMap<String, Result<Window, E>>,
+    usage: &HashMap<String, Result<Option<Window>, E>>,
 ) -> Plan<'a> {
+    if !provider.has_weekly_quota() {
+        return Plan::Skip;
+    }
     let pool: Vec<&AuthFile> = files
         .iter()
         .filter(|f| !f.disabled && f.provider == provider.name())
@@ -422,9 +435,10 @@ pub fn plan<'a, E: std::fmt::Display>(
     let mut windows = HashMap::new();
     for account in &pool {
         match usage.get(&account.name) {
-            Some(Ok(window)) => {
+            Some(Ok(Some(window))) => {
                 windows.insert(account.name.clone(), *window);
             }
+            Some(Ok(None)) => return Plan::Incomplete(account.label.clone()),
             Some(Err(reason)) => return Plan::Incomplete(format!("{} ({reason})", account.label)),
             None => return Plan::Incomplete(account.label.clone()),
         }
@@ -545,7 +559,10 @@ mod tests {
         assert_eq!(extra.scoped[0].window.resets_at, reset);
         assert!(extra.scoped[1].window.exhausted && !extra.scoped[0].window.exhausted);
         assert_eq!(extra.five_hour.unwrap().used_percent, 27.8);
-        assert_eq!(provider.weekly(&body, now()).unwrap().used_percent, 45.);
+        assert_eq!(
+            provider.weekly(&body, now()).unwrap().unwrap().used_percent,
+            45.
+        );
         assert_eq!(
             provider.additional_windows(&body, reset),
             AdditionalWindows::default()
@@ -694,22 +711,37 @@ mod tests {
             account("x", "codex", 1),
         ];
         let usage = HashMap::from([
-            ("a".to_string(), Ok(window(1, false))),
+            ("a".to_string(), Ok(Some(window(1, false)))),
             ("b".to_string(), Err("HTTP 500".to_string())),
         ]);
         assert!(
             matches!(plan(Provider::Claude, &files, &usage), Plan::Incomplete(reason) if reason.contains("HTTP 500"))
         );
         assert!(matches!(plan(Provider::Codex, &files, &usage), Plan::Skip));
-        let usage: HashMap<String, Result<Window, String>> = HashMap::from([
-            ("a".to_string(), Ok(window(1, false))),
-            ("b".to_string(), Ok(window(2, false))),
+        let usage: HashMap<String, Result<Option<Window>, String>> = HashMap::from([
+            ("a".to_string(), Ok(Some(window(1, false)))),
+            ("b".to_string(), Ok(Some(window(2, false)))),
         ]);
         let Plan::Apply { changed, targets } = plan(Provider::Claude, &files, &usage) else {
             panic!()
         };
         assert_eq!(changed, vec![("a", 1), ("b", 2)]);
         assert_eq!(targets, HashMap::from([("a".into(), 2), ("b".into(), 1)]));
+    }
+
+    #[test]
+    fn signed_in_only_providers_never_rebalance() {
+        let files = vec![
+            account("g1", "antigravity", 1),
+            account("g2", "antigravity", 2),
+        ];
+        let usage: HashMap<String, Result<Option<Window>, String>> =
+            HashMap::from([("g1".to_string(), Ok(None)), ("g2".to_string(), Ok(None))]);
+        assert!(matches!(
+            plan(Provider::Antigravity, &files, &usage),
+            Plan::Skip
+        ));
+        assert_eq!(Provider::Antigravity.weekly(&json!({}), now()), Ok(None));
     }
 
     struct Fake {

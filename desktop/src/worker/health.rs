@@ -5,6 +5,8 @@ use chrono::{DateTime, Local, Utc};
 use super::api::{AuthFile, AuthStatus};
 use super::priority::{Provider, Window};
 
+pub type Probe = Result<Option<Window>, ProbeError>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError {
     NoAuthIndex,
@@ -125,7 +127,7 @@ impl Health {
         match (self.auth, self.quota) {
             (Check::Failed(_), _) => "Sign in again".into(),
             (_, Check::Failed(QuotaFailure::Exhausted)) => "Limit reached".into(),
-            (_, Check::Ok) => "Ready".into(),
+            (_, Check::Ok) | (Check::Ok, Check::Unknown(Unknown::Unsupported)) => "Ready".into(),
             (_, Check::Unknown(_)) => "Usage unknown".into(),
         }
     }
@@ -138,10 +140,7 @@ pub fn short_time(moment: DateTime<Utc>) -> String {
         .to_string()
 }
 
-pub fn assess(
-    file: &AuthFile,
-    probe: Option<&Result<Window, ProbeError>>,
-) -> (Availability, Health) {
+pub fn assess(file: &AuthFile, probe: Option<&Probe>) -> (Availability, Health) {
     if file.disabled || file.status == AuthStatus::Disabled {
         return (
             Availability::Disabled,
@@ -158,9 +157,11 @@ pub fn assess(
         AuthStatus::Active => Check::Ok,
         _ => Check::Unknown(Unknown::NotChecked),
     };
-    let mut quota = Check::Unknown(match Provider::parse(&file.provider) {
-        Some(_) => Unknown::NotChecked,
-        None => Unknown::Unsupported,
+    let tracks_quota = Provider::parse(&file.provider).is_some_and(Provider::has_weekly_quota);
+    let mut quota = Check::Unknown(if tracks_quota {
+        Unknown::NotChecked
+    } else {
+        Unknown::Unsupported
     });
     let mut usage = None;
     match probe {
@@ -168,21 +169,25 @@ pub fn assess(
             if !auth.failed() {
                 auth = Check::Ok;
             }
-            quota = if window.exhausted {
-                Check::Failed(QuotaFailure::Exhausted)
-            } else {
-                Check::Ok
-            };
-            usage = Some(Usage {
-                used_percent: window.used_percent,
-                resets_at: window.resets_at,
-            });
+            if let Some(window) = window {
+                quota = if window.exhausted {
+                    Check::Failed(QuotaFailure::Exhausted)
+                } else {
+                    Check::Ok
+                };
+                usage = Some(Usage {
+                    used_percent: window.used_percent,
+                    resets_at: window.resets_at,
+                });
+            }
         }
         Some(Err(ProbeError::Status(401 | 403))) => {
             auth = Check::Failed(AuthFailure::Rejected);
-            quota = Check::Unknown(Unknown::NeedsSignIn);
+            if tracks_quota {
+                quota = Check::Unknown(Unknown::NeedsSignIn);
+            }
         }
-        Some(Err(error)) => {
+        Some(Err(error)) if tracks_quota => {
             quota = Check::Unknown(match error {
                 ProbeError::NoAuthIndex | ProbeError::NoUsageAccess => Unknown::NoUsageAccess,
                 ProbeError::Status(429) => Unknown::RateLimited,
@@ -193,7 +198,7 @@ pub fn assess(
                 ProbeError::Unrecognized => Unknown::Unrecognized,
             });
         }
-        None => {}
+        Some(Err(_)) | None => {}
     }
     (Availability::Enabled, Health { auth, quota, usage })
 }
@@ -235,7 +240,7 @@ mod tests {
     fn disabled_is_availability_not_failure() {
         let mut disabled = file("claude");
         disabled.disabled = true;
-        let (availability, health) = assess(&disabled, Some(&Ok(window(10., false))));
+        let (availability, health) = assess(&disabled, Some(&Ok(Some(window(10., false)))));
         assert_eq!(availability, Availability::Disabled);
         assert!(!health.has_issue());
         assert_eq!(health.auth, Check::Unknown(Unknown::Disabled));
@@ -247,9 +252,9 @@ mod tests {
     fn probe_results_map_to_typed_auth_and_quota() {
         let claude = file("claude");
         let cases = [
-            (Ok(window(40., false)), Check::Ok, Check::Ok),
+            (Ok(Some(window(40., false))), Check::Ok, Check::Ok),
             (
-                Ok(window(100., true)),
+                Ok(Some(window(100., true))),
                 Check::Ok,
                 Check::Failed(QuotaFailure::Exhausted),
             ),
@@ -288,11 +293,33 @@ mod tests {
     }
 
     #[test]
+    fn signed_in_only_accounts_are_ready_without_usage() {
+        let gemini = file("antigravity");
+        let cases = [
+            (None, Check::Ok, "Ready"),
+            (Some(Ok(None)), Check::Ok, "Ready"),
+            (Some(Err(ProbeError::Status(502))), Check::Ok, "Ready"),
+            (
+                Some(Err(ProbeError::Status(401))),
+                Check::Failed(AuthFailure::Rejected),
+                "Sign in again",
+            ),
+        ];
+        for (probe, auth, headline) in cases {
+            let (availability, health) = assess(&gemini, probe.as_ref());
+            assert_eq!(health.auth, auth, "{probe:?}");
+            assert_eq!(health.quota, Check::Unknown(Unknown::Unsupported));
+            assert_eq!(health.usage, None);
+            assert_eq!(health.headline(availability), headline);
+        }
+    }
+
+    #[test]
     fn auth_file_aggregate_does_not_imply_account_cooldown() {
         let mut errored = file("codex");
         errored.status = AuthStatus::Error;
         errored.unavailable = true;
-        let (_, health) = assess(&errored, Some(&Ok(window(5., false))));
+        let (_, health) = assess(&errored, Some(&Ok(Some(window(5., false)))));
         assert_eq!(health.auth, Check::Failed(AuthFailure::ProxyError));
         assert_eq!(health.quota, Check::Ok);
         assert_eq!(health.headline(Availability::Enabled), "Sign in again");

@@ -3,17 +3,18 @@ use gpui::{prelude::*, *};
 use crate::ui::*;
 use crate::worker::{
     Account, Availability, Check, Command, Cooldown, Credit, DisabledReason, Edit, Endpoint, Kind,
-    ModelAccess, Provider, ProviderGroup, short_time,
+    ModelAccess, Provider, ProviderGroup, Unknown, short_time,
 };
 use crate::{Filter, Relay, Snapshot};
 use chrono::{DateTime, Utc};
 use std::cmp::Reverse;
 
 impl Filter {
-    const OPTIONS: [(Self, &'static str); 7] = [
+    const OPTIONS: [(Self, &'static str); 8] = [
         (Self::All, "All"),
         (Self::Claude, "Claude"),
         (Self::Codex, "Codex"),
+        (Self::Gemini, "Gemini"),
         (Self::ApiKey, "API key"),
         (Self::Disabled, "Disabled"),
         (Self::Cooldown, "Cooldown"),
@@ -22,10 +23,11 @@ impl Filter {
 
     fn empty(self, state: &Snapshot, now: DateTime<Utc>) -> &'static str {
         match self {
-            Self::All => "Sign in with Claude or Codex, or add an API provider.",
+            Self::All => "Sign in with Claude, Codex or Gemini, or add an API provider.",
             Self::Claude => "No Claude accounts or API providers.",
             Self::Codex => "No Codex accounts.",
-            Self::ApiKey => "No API providers. Select Add API provider to add one.",
+            Self::Gemini => "No Gemini accounts.",
+            Self::ApiKey => "No API providers. Select API provider above to add one.",
             Self::Disabled => "No disabled accounts or providers.",
             Self::Cooldown if !state.running || !state.activity.fresh(now) => {
                 "Cooldowns unavailable. Relay needs current activity."
@@ -118,6 +120,11 @@ impl Entry<'_> {
 
     fn weekly_bar(&self, now: DateTime<Utc>) -> Option<QuotaBarState> {
         match self {
+            Self::OAuth(a)
+                if !Provider::parse(&a.provider).is_some_and(Provider::has_weekly_quota) =>
+            {
+                None
+            }
             Self::OAuth(a) => Some(QuotaBarState::new(
                 a,
                 a.health
@@ -150,6 +157,7 @@ impl Entry<'_> {
             Filter::All => true,
             Filter::Claude => self.provider() == Some(Provider::Claude),
             Filter::Codex => self.provider() == Some(Provider::Codex),
+            Filter::Gemini => self.provider() == Some(Provider::Antigravity),
             Filter::ApiKey => matches!(self, Self::Api(_)),
             Filter::Disabled => self.disabled(),
             Filter::Cooldown => self.timer(state, now).is_some(),
@@ -178,7 +186,9 @@ impl Entry<'_> {
                     (Availability::Disabled, _, _) => Tone::Quiet,
                     (_, Check::Failed(_), _) => Tone::Bad,
                     (_, _, Check::Failed(_)) => Tone::Warn,
-                    (_, _, Check::Ok) => Tone::Good,
+                    (_, _, Check::Ok) | (_, Check::Ok, Check::Unknown(Unknown::Unsupported)) => {
+                        Tone::Good
+                    }
                     _ => Tone::Quiet,
                 };
                 (headline, tone)
@@ -235,6 +245,13 @@ impl QuotaBarState {
             Self::Active { used_percent, .. } => format!("{}% used", percent(*used_percent)),
             Self::Disabled => "Disabled".into(),
             Self::Unknown => "—".into(),
+        }
+    }
+
+    fn reset_summary(&self, now: DateTime<Utc>) -> String {
+        match self {
+            Self::Active { resets_at, .. } => compact_countdown(*resets_at, now),
+            Self::Disabled | Self::Unknown => String::new(),
         }
     }
 
@@ -439,7 +456,7 @@ fn strip_label(text: &'static str) -> Div {
     label(text, 11., MUTED).w(px(34.)).flex_shrink_0()
 }
 
-const STRIP_VALUE: f32 = 68.;
+const STRIP_VALUE: f32 = 78.;
 
 fn strip_value(text: String) -> Div {
     row()
@@ -475,17 +492,41 @@ pub(crate) fn countdown(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
-pub fn provider_glyph(provider: Provider) -> Svg {
-    match provider {
-        Provider::Claude => glyph("Claude", CLAUDE),
-        Provider::Codex => glyph("Codex", VIOLET),
+fn compact_countdown(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let minutes = (reset - now).num_minutes().max(0);
+    let (days, hours, mins) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    match (days, hours, mins) {
+        (0, 0, 0) => "<1m left".into(),
+        (0, 0, m) => format!("{m}m left"),
+        (0, h, 0) => format!("{h}h left"),
+        (0, h, m) => format!("{h}h{m}m left"),
+        (d, 0, 0) => format!("{d}d left"),
+        (d, 0, m) => format!("{d}d{m}m left"),
+        (d, h, _) => format!("{d}d{h}h left"),
     }
+}
+
+fn provider_short(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "Claude",
+        Provider::Codex => "Codex",
+        Provider::Antigravity => "Gemini",
+    }
+}
+
+pub fn provider_glyph(provider: Provider) -> Svg {
+    let color = match provider {
+        Provider::Claude => CLAUDE,
+        Provider::Codex => VIOLET,
+        Provider::Antigravity => GEMINI,
+    };
+    glyph(provider_short(provider), color)
 }
 
 pub fn provider_title(name: &str) -> String {
     match Provider::parse(name) {
-        Some(Provider::Claude) => "Claude".into(),
-        Some(Provider::Codex) => "Codex".into(),
+        Some(Provider::Antigravity) => "Gemini (agy)".into(),
+        Some(provider) => provider_short(provider).into(),
         None if name.is_empty() => "Unknown provider".into(),
         None => name.into(),
     }
@@ -511,6 +552,10 @@ impl Snapshot {
         let mut accounts: Vec<_> = self.accounts.iter().collect();
         accounts.sort_unstable_by_key(|a| {
             (
+                Provider::ALL
+                    .iter()
+                    .position(|p| p.name() == a.provider)
+                    .unwrap_or(Provider::ALL.len()),
                 &a.provider,
                 a.availability == Availability::Disabled,
                 Reverse(a.priority),
@@ -616,25 +661,30 @@ impl Relay {
                         if issues > 0 { Tone::Warn } else { Tone::Good },
                     ))
                     .child(div().flex_1())
-                    .children([Provider::Claude, Provider::Codex].map(|provider| {
-                        let title = provider_title(provider.name());
-                        button(
-                            provider.name(),
-                            format!("Add {title}"),
-                            &title,
-                            can_login,
-                            move |v, _, cx| v.send(Command::Login(provider), cx),
-                            cx,
-                        )
-                    }))
-                    .child(button(
-                        "add-provider",
-                        "Add API provider",
-                        "plus",
-                        !self.state.busy,
-                        |v, window, cx| v.open_editor(None, window, cx),
-                        cx,
-                    )),
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(label("Add", 13., MUTED))
+                            .children(Provider::ALL.map(|provider| {
+                                let title = provider_short(provider);
+                                button(
+                                    provider.name(),
+                                    title,
+                                    title,
+                                    can_login,
+                                    move |v, _, cx| v.send(Command::Login(provider), cx),
+                                    cx,
+                                )
+                            }))
+                            .child(button(
+                                "add-provider",
+                                "API provider",
+                                "key",
+                                !self.state.busy,
+                                |v, window, cx| v.open_editor(None, window, cx),
+                                cx,
+                            )),
+                    ),
             )
             .child(
                 row()
@@ -799,9 +849,7 @@ impl Relay {
             .child(row().child(details).child(switch))
             .child(
                 self.request_strip(&indices)
-                    .when(weekly.is_some(), |d| {
-                        d.child(div().w(px(STRIP_VALUE)).flex_shrink_0())
-                    }),
+                    .when_some(weekly, |d, bar| d.child(strip_value(bar.reset_summary(now)))),
             )
             .when_some(weekly, |d, bar| {
                 d.child(
@@ -1057,6 +1105,7 @@ impl Relay {
         };
         let open = self.expanded.contains(&entry.key());
         let ready = self.account_ready(a);
+        let quota = entry.provider().is_some_and(Provider::has_weekly_quota);
         stack()
             .child(self.entry_header(entry, sub, cx))
             .when(open, |d| {
@@ -1080,8 +1129,8 @@ impl Relay {
                             )
                         })
                         .when_some(self.cooldown_alert(&a.index, cx), |d, alert| d.child(alert))
-                        .child(self.usage_card(a, ready, cx))
-                        .child(self.reset_card(a, ready, cx))
+                        .child(self.usage_card(a, quota, ready, cx))
+                        .when(quota, |d| d.child(self.reset_card(a, ready, cx)))
                         .child(self.models_card(entry, cx))
                         .when(!self.state.automatic, |d| {
                             d.child(self.priority_stepper(a, cx))
@@ -1124,31 +1173,38 @@ impl Relay {
             })
     }
 
-    fn usage_card(&self, a: &Account, ready: bool, cx: &Context<Self>) -> Div {
+    fn usage_card(&self, a: &Account, quota: bool, ready: bool, cx: &Context<Self>) -> Div {
         let now = Utc::now();
-        let reason = match (a.availability, a.health.quota) {
-            (Availability::Enabled, Check::Unknown(why)) => Some(why.to_string()),
+        let reason = match (quota, a.availability, a.health.quota) {
+            (true, Availability::Enabled, Check::Unknown(why)) => Some(why.to_string()),
             _ => None,
+        };
+        let (title, action) = if quota {
+            ("Usage", "Check quota")
+        } else {
+            ("Sign-in", "Check sign-in")
         };
         let index = a.index.clone();
         subcard()
             .child(
                 row()
-                    .child(bold("Usage", 12., INK))
+                    .child(bold(title, 12., INK))
                     .child(div().flex_1())
                     .when_some(a.checked_at, |d, at| {
                         d.child(label(format!("Checked {}", short_time(at)), 11., MUTED))
                     })
                     .child(button(
                         "oauth-check",
-                        "Check quota",
+                        action,
                         "Refresh",
                         ready && a.availability == Availability::Enabled,
                         move |v, _, cx| v.send(Command::CheckAccounts(Some(index.clone())), cx),
                         cx,
                     )),
             )
-            .children(UsageBarRow::all(a, now).iter().map(|bar| bar.view(now)))
+            .when(quota, |d| {
+                d.children(UsageBarRow::all(a, now).iter().map(|bar| bar.view(now)))
+            })
             .when_some(reason, |d, why| d.child(label(why, 12., MUTED)))
             .when_some(self.state.checks.get(&a.index), |d, note| {
                 d.child(label(note.clone(), 11., MUTED))
@@ -1558,7 +1614,7 @@ impl Relay {
 mod tests {
     use super::{
         Entry, Filter, ModelSet, Models, QuotaBarState, Requests, ResetState, Snapshot,
-        UsageBarRow, Utc, credit_meta, reset_badge, switch_targets,
+        UsageBarRow, Utc, compact_countdown, credit_meta, reset_badge, switch_targets,
     };
     use crate::ui::{AMBER, RED, Tone, VIOLET};
     use crate::worker::{Account, Availability, Credit, ModelAccess};
@@ -1703,6 +1759,35 @@ mod tests {
     }
 
     #[test]
+    fn compact_countdown_keeps_the_two_largest_units() {
+        let now = Utc::now();
+        let left = |d: i64, h: i64, m: i64| {
+            compact_countdown(now + Duration::minutes(d * 1440 + h * 60 + m), now)
+        };
+        assert_eq!(left(4, 0, 5), "4d5m left");
+        assert_eq!(left(4, 5, 0), "4d5h left");
+        assert_eq!(left(4, 5, 30), "4d5h left");
+        assert_eq!(left(4, 0, 0), "4d left");
+        assert_eq!(left(0, 16, 5), "16h5m left");
+        assert_eq!(left(0, 16, 0), "16h left");
+        assert_eq!(left(0, 0, 45), "45m left");
+        assert_eq!(left(0, 0, 0), "<1m left");
+        assert_eq!(compact_countdown(now - Duration::hours(2), now), "<1m left");
+    }
+
+    #[test]
+    fn reset_summary_shows_countdown_only_for_active_windows() {
+        let now = Utc::now();
+        let active = QuotaBarState::Active {
+            used_percent: 57.,
+            resets_at: now + Duration::days(6) + Duration::hours(23),
+        };
+        assert_eq!(active.reset_summary(now), "6d23h left");
+        assert_eq!(QuotaBarState::Unknown.reset_summary(now), "");
+        assert_eq!(QuotaBarState::Disabled.reset_summary(now), "");
+    }
+
+    #[test]
     fn weekly_bar_shows_used_share_with_warning_tones_and_hides_stale_windows() {
         let now = Utc::now();
         let reset = now + Duration::days(3);
@@ -1757,7 +1842,7 @@ mod tests {
         for entry in state.entries() {
             assert_eq!(
                 entry.weekly_bar(now).is_some(),
-                matches!(entry, Entry::OAuth(_))
+                matches!(entry, Entry::OAuth(a) if a.provider != "antigravity")
             );
         }
     }
@@ -1780,9 +1865,10 @@ mod tests {
         assert_eq!(
             counts,
             [
-                ("All", 11),
+                ("All", 12),
                 ("Claude", 5),
                 ("Codex", 4),
+                ("Gemini", 1),
                 ("API key", 4),
                 ("Disabled", 3),
                 ("Cooldown", 2),
@@ -1858,7 +1944,7 @@ mod tests {
             let entries = state.entries();
             let keys = entries.iter().map(|e| e.key()).collect::<Vec<_>>();
             assert_eq!(
-                &keys[..7],
+                &keys[..8],
                 [
                     "oauth:claude-work.json",
                     "oauth:claude-lab.json",
@@ -1867,10 +1953,11 @@ mod tests {
                     "oauth:codex-dev.json",
                     "oauth:codex-team.json",
                     "oauth:codex-backup.json",
+                    "oauth:antigravity-gemini.json",
                 ]
             );
             assert_eq!(
-                &keys[7..],
+                &keys[8..],
                 state
                     .providers
                     .iter()

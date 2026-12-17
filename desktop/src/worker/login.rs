@@ -14,6 +14,7 @@ pub fn endpoint(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "/v0/management/anthropic-auth-url",
         Provider::Codex => "/v0/management/codex-auth-url",
+        Provider::Antigravity => "/v0/management/antigravity-auth-url",
     }
 }
 
@@ -21,6 +22,7 @@ fn authorize_prefix(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "https://claude.ai/oauth/authorize?",
         Provider::Codex => "https://auth.openai.com/oauth/authorize?",
+        Provider::Antigravity => "https://accounts.google.com/o/oauth2/v2/auth?",
     }
 }
 
@@ -82,6 +84,20 @@ mod tests {
             Provider::Codex,
             "https://auth.openai.com/oauth/authorize?state=abc"
         ));
+        assert!(trusted_url(
+            Provider::Antigravity,
+            "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&state=abc"
+        ));
+        for bad in [
+            "https://claude.ai/oauth/authorize?state=abc",
+            "http://accounts.google.com/o/oauth2/v2/auth?state=abc",
+            "https://accounts.google.com.evil.com/o/oauth2/v2/auth?state=abc",
+            "https://accounts.google.com@evil.com/o/oauth2/v2/auth?state=abc",
+            "https://accounts.google.com/o/oauth2/v2/auth?state=abc#frag",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+        ] {
+            assert!(!trusted_url(Provider::Antigravity, bad), "{bad}");
+        }
         for bad in [
             "https://auth.openai.com/oauth/authorize?state=abc",
             "http://claude.ai/oauth/authorize?x",

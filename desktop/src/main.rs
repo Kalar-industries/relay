@@ -53,6 +53,7 @@ enum Filter {
     All,
     Claude,
     Codex,
+    Gemini,
     ApiKey,
     Disabled,
     Cooldown,
