@@ -97,6 +97,13 @@ impl Relay {
         self.close_forms(window, cx);
     }
 
+    fn open_account(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter = Filter::All;
+        self.expanded.insert(key.to_string());
+        self.account_scroll.set_offset(Point::default());
+        self.navigate(Page::Accounts, window, cx);
+    }
+
     fn toggle_proxy(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if !self.state.busy {
             self.send(
@@ -451,7 +458,7 @@ impl Relay {
             return vec![self.confirm_view(window, cx).into_any_element()];
         }
         match self.page {
-            Page::Overview => vec![self.overview().into_any_element()],
+            Page::Overview => vec![self.overview(cx).into_any_element()],
             Page::Routing => vec![self.routing_view(cx).into_any_element()],
             Page::Settings => vec![self.settings_view(cx).into_any_element()],
             Page::Accounts => vec![

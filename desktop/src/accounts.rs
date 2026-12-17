@@ -83,7 +83,7 @@ pub enum Entry<'a> {
 }
 
 impl Entry<'_> {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         match self {
             Entry::OAuth(a) => format!("oauth:{}", a.name),
             Entry::Api(g) => format!("api:{}", g.keys.first().map_or(&g.id, |k| &k.id)),
@@ -449,7 +449,7 @@ fn strip_value(text: String) -> Div {
         .child(label(text, 11., MUTED).whitespace_nowrap())
 }
 
-fn percent(value: f64) -> String {
+pub(crate) fn percent(value: f64) -> String {
     if value > 0. && value < 0.1 {
         "<0.1".into()
     } else if value > 99.9 && value < 100. {
@@ -459,7 +459,7 @@ fn percent(value: f64) -> String {
     }
 }
 
-fn countdown(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub(crate) fn countdown(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let minutes = (reset - now).num_minutes();
     if minutes == 0 {
         "<1m".to_owned()
@@ -472,6 +472,13 @@ fn countdown(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
             minutes / 60 % 24,
             minutes % 60
         )
+    }
+}
+
+pub fn provider_glyph(provider: Provider) -> Svg {
+    match provider {
+        Provider::Claude => glyph("Claude", CLAUDE),
+        Provider::Codex => glyph("Codex", VIOLET),
     }
 }
 
@@ -759,8 +766,7 @@ impl Relay {
             }
         };
         let icon = match (entry, entry.provider()) {
-            (_, Some(Provider::Claude)) => glyph("Claude", CLAUDE),
-            (_, Some(Provider::Codex)) => glyph("Codex", VIOLET),
+            (_, Some(provider)) => provider_glyph(provider),
             (Entry::Api(_), None) => glyph("key", MUTED),
             (Entry::OAuth(_), None) => glyph("Accounts", MUTED),
         };

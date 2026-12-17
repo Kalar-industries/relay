@@ -48,6 +48,7 @@ pub enum Tone {
     Bad,
     Warn,
     Quiet,
+    Accent,
 }
 
 impl Tone {
@@ -57,6 +58,7 @@ impl Tone {
             Tone::Bad => (RED, Swatch(0xfde8ea, 0x4b2635)),
             Tone::Warn => (AMBER, Swatch(0xfff1d9, 0x48351e)),
             Tone::Quiet => (MUTED, Swatch(0xededf3, 0x30313f)),
+            Tone::Accent => (VIOLET, ACCENT_BG),
         }
     }
 }
