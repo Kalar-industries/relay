@@ -1,6 +1,7 @@
 use crate::{
     Relay,
     accounts::{Entry, ResetState, countdown, percent, provider_glyph, provider_title},
+    charts::{self, BurnDown},
     runway::{self, Outcome, PaceSource, Runway},
     ui::*,
     worker::{Account, Availability, Check, Provider, Snapshot, short_time},
@@ -152,6 +153,7 @@ struct ExpiringAccount {
     urgency: Urgency,
     driver: Pool,
     others: Vec<Pool>,
+    burndown: BurnDown,
 }
 
 impl ExpiringAccount {
@@ -180,6 +182,14 @@ impl ExpiringAccount {
             .filter_map(|(i, p)| p.urgency.map(|u| (i, u)))
             .min_by_key(|&(i, u)| (u, pools[i].scope.is_some(), pools[i].resets_at))?;
         let driver = pools.remove(position);
+        let burndown = BurnDown::new(
+            state.quota_history.points(),
+            &a.name,
+            driver.scope.as_deref().unwrap_or_default(),
+            driver.remaining_pct,
+            driver.resets_at,
+            now,
+        );
         Some(ExpiringAccount {
             key: Entry::OAuth(a).key(),
             label: a.label.clone(),
@@ -188,6 +198,7 @@ impl ExpiringAccount {
             urgency,
             driver,
             others: pools,
+            burndown,
         })
     }
 }
@@ -439,10 +450,15 @@ fn expiring_panel(state: &Snapshot, now: DateTime<Utc>, cx: &Context<Relay>) -> 
 fn expiring_card(item: ExpiringAccount, now: DateTime<Utc>, cx: &Context<Relay>) -> Stateful<Div> {
     let burn = item.urgency == Urgency::BurnFast;
     let driver = &item.driver;
-    let week_left = hours_until(driver.resets_at, now) / 168.;
+    let unused = item.burndown.projected_unused_pct;
     let left = match &driver.scope {
         None => format!("{}% left", percent(driver.remaining_pct)),
         Some(name) => format!("{name} · {}% left", percent(driver.remaining_pct)),
+    };
+    let pace = if unused >= 1. {
+        format!("~{}% unused at current pace", percent(unused.round()))
+    } else {
+        "on pace to finish".into()
     };
     let key = item.key.clone();
     stack()
@@ -466,6 +482,13 @@ fn expiring_card(item: ExpiringAccount, now: DateTime<Utc>, cx: &Context<Relay>)
                 .child(bold(item.label, 14., INK).truncate())
                 .when_some(item.role, |d, role| d.child(role.chip()))
                 .child(div().flex_1())
+                .when(unused >= 1., |d| {
+                    d.child(bold(
+                        format!("~{}% unused", percent(unused.round())),
+                        12.,
+                        if burn { RED } else { AMBER },
+                    ))
+                })
                 .child(chip(
                     format!(
                         "{} · {}",
@@ -475,72 +498,26 @@ fn expiring_card(item: ExpiringAccount, now: DateTime<Utc>, cx: &Context<Relay>)
                     Urgency::tone(Some(item.urgency)),
                 )),
         )
-        .child(
-            row()
-                .child(
-                    div()
-                        .flex_1()
-                        .relative()
-                        .h(px(14.))
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(8.))
-                                .rounded_full()
-                                .bg(paint(LINE))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(paint(if burn { RED } else { AMBER }))
-                                        .w(relative(
-                                            (driver.remaining_pct / 100.).clamp(0., 1.) as f32
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(relative(week_left.clamp(0.02, 0.98) as f32))
-                                .ml(px(-1.))
-                                .w(px(2.))
-                                .h(px(14.))
-                                .rounded_full()
-                                .bg(paint(INK)),
-                        ),
-                )
-                .child(
-                    row()
-                        .flex_shrink_0()
-                        .min_w(px(64.))
-                        .justify_end()
-                        .child(bold(left, 13., INK)),
-                ),
-        )
+        .child(charts::burndown_chart(&item.burndown, burn))
         .child(
             row()
                 .flex_wrap()
                 .child(label(
                     format!(
-                        "Resets {} · {}% of week left · needs ~{:.1}%/hr",
+                        "Resets {} · {left} · {pace} · needs ~{:.1}%/hr",
                         short_time(driver.resets_at),
-                        percent((week_left * 100.).clamp(0., 100.).round()),
                         driver.burn_per_hour(now)
                     ),
                     12.,
                     MUTED,
                 ))
                 .child(div().flex_1())
-                .children(item.others.iter().map(|p| {
+                .child(row().gap(px(6.)).children(item.others.iter().map(|p| {
                     chip(
                         format!("{} {}% left", p.name(), percent(p.remaining_pct)),
                         Urgency::tone(p.urgency),
                     )
-                })),
+                }))),
         )
 }
 
@@ -723,51 +700,6 @@ fn runway_verdict(r: &Runway, now: DateTime<Utc>) -> (String, String) {
     }
 }
 
-fn runway_bar(r: &Runway) -> Div {
-    let usable = if matches!(r.outcome, Outcome::OutNow { .. } | Outcome::GapAhead { .. }) {
-        VIOLET
-    } else {
-        GREEN
-    };
-    div()
-        .relative()
-        .h(px(16.))
-        .flex()
-        .items_center()
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .h(px(10.))
-                .rounded_full()
-                .bg(paint(LINE))
-                .overflow_hidden()
-                .children(r.segments.iter().map(|s| {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .h_full()
-                        .left(relative(s.start_frac))
-                        .w(relative(s.end_frac - s.start_frac))
-                        .bg(paint(if s.blocked { RED } else { usable }))
-                        .when(s.start_frac <= 0., |d| d.rounded_l_full())
-                        .when(s.end_frac >= 1., |d| d.rounded_r_full())
-                })),
-        )
-        .children(r.ticks.iter().map(|t| {
-            div()
-                .absolute()
-                .top_0()
-                .left(relative(t.frac.clamp(0.005, 0.995)))
-                .ml(px(-1.))
-                .w(px(2.))
-                .h(px(16.))
-                .rounded_full()
-                .bg(paint(if t.ends_gap { GREEN } else { INK }))
-                .when(!t.ends_gap, |d| d.opacity(0.6))
-        }))
-}
-
 fn runway_scale() -> Div {
     div()
         .relative()
@@ -835,10 +767,15 @@ fn runway_card(r: Runway, now: DateTime<Utc>, cx: &Context<Relay>) -> Stateful<D
                 .child(runway_status(&r, now)),
         )
         .when(r.outcome != Outcome::Unchecked, |d| {
+            let pins = charts::runway_pins(&r, now);
             d.child(
                 stack()
-                    .gap(px(2.))
-                    .child(runway_bar(&r))
+                    .gap(px(4.))
+                    .when(!pins.top.is_empty(), |d| d.child(charts::pin_row(pins.top)))
+                    .child(charts::runway_timeline_bar(&r))
+                    .when(!pins.bottom.is_empty(), |d| {
+                        d.child(charts::pin_row(pins.bottom))
+                    })
                     .child(runway_scale()),
             )
         })

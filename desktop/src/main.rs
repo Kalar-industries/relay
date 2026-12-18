@@ -1,4 +1,5 @@
 mod accounts;
+mod charts;
 mod dashboard;
 mod editor;
 mod field;

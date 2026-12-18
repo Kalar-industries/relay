@@ -31,6 +31,7 @@ pub struct Segment {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RestockTick {
+    pub at: DateTime<Utc>,
     pub frac: f32,
     pub label: String,
     pub ends_gap: bool,
@@ -409,6 +410,7 @@ impl Timeline {
         for slot in slots.iter_mut().filter(|s| s.next_reset == at) {
             if at <= self.now + WEEK {
                 self.ticks.push(RestockTick {
+                    at,
                     frac: self.frac(at),
                     label: slot.label.clone(),
                     ends_gap,
@@ -744,11 +746,13 @@ mod tests {
             runway.ticks,
             [
                 RestockTick {
+                    at: at(50.),
                     frac: frac(50.),
                     label: "b".into(),
                     ends_gap: true
                 },
                 RestockTick {
+                    at: at(100.),
                     frac: frac(100.),
                     label: "a".into(),
                     ends_gap: false

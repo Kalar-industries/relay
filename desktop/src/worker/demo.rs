@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc;
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, Timelike, Utc};
 use serde_json::{Value, json};
 
 use super::activity::{Activity, Client, Cooldown, Identity, Sample, Scope};
@@ -164,8 +164,9 @@ fn sample_accounts(started: chrono::DateTime<Utc>) -> (Vec<AuthFile>, HashMap<St
     (files, probes)
 }
 
-/// Six hours of weekly quota readings that end at the current usage. Codex
-/// burns fast enough to run dry before its next restock; Claude keeps pace.
+/// Weekly quota readings that end at the current usage: busy days and quiet
+/// nights since each cycle began, then a steady six hours. Codex burns fast
+/// enough to run dry before its next restock; Claude keeps pace.
 fn sample_history(accounts: &[Account], now: chrono::DateTime<Utc>) -> QuotaHistory {
     let mut latest = QuotaHistory::default();
     latest.record_accounts(accounts, now);
@@ -180,14 +181,47 @@ fn sample_history(accounts: &[Account], now: chrono::DateTime<Utc>) -> QuotaHist
         .points()
         .iter()
         .flat_map(|p| {
-            (0..=24).map(move |step| QuotaPoint {
+            let recent = (0..=24).map(move |step| QuotaPoint {
                 at: p.at - Duration::minutes(15 * step),
                 used_percent: (p.used_percent - per_hour(p) * step as f64 / 4.).max(0.),
                 ..p.clone()
-            })
+            });
+            let six_hours_ago = (p.used_percent - per_hour(p) * 6.).max(0.);
+            cycle_history(p, six_hours_ago, p.at - Duration::hours(6)).chain(recent)
         })
         .collect::<Vec<_>>()
         .into()
+}
+
+/// A reading every three hours from the cycle start of `p` until `until`,
+/// when usage reached `used`. Daytime hours burn more than night hours.
+fn cycle_history(
+    p: &QuotaPoint,
+    used: f64,
+    until: chrono::DateTime<Utc>,
+) -> impl Iterator<Item = QuotaPoint> {
+    let start = p.resets_at - Duration::days(7);
+    let hours = (until - start).num_hours().max(0);
+    let busy = move |h: i64| {
+        if (8..22).contains(&(start + Duration::hours(h)).hour()) {
+            1.
+        } else {
+            0.15
+        }
+    };
+    let total: f64 = (0..hours).map(busy).sum();
+    let p = p.clone();
+    (0..hours)
+        .scan(0., move |spent, h| {
+            *spent += busy(h);
+            Some((h + 1, *spent))
+        })
+        .filter(move |&(h, _)| h % 3 == 0 && h < hours)
+        .map(move |(h, spent)| QuotaPoint {
+            at: start + Duration::hours(h),
+            used_percent: used * spent / total,
+            ..p.clone()
+        })
 }
 
 struct Demo {

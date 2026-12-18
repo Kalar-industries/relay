@@ -517,17 +517,7 @@ pub(crate) fn countdown(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
 }
 
 fn compact_countdown(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let minutes = (reset - now).num_minutes().max(0);
-    let (days, hours, mins) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
-    match (days, hours, mins) {
-        (0, 0, 0) => "<1m left".into(),
-        (0, 0, m) => format!("{m}m left"),
-        (0, h, 0) => format!("{h}h left"),
-        (0, h, m) => format!("{h}h{m}m left"),
-        (d, 0, 0) => format!("{d}d left"),
-        (d, 0, m) => format!("{d}d{m}m left"),
-        (d, h, _) => format!("{d}d{h}h left"),
-    }
+    format!("{} left", crate::charts::compact(reset - now))
 }
 
 fn provider_short(provider: Provider) -> &'static str {
