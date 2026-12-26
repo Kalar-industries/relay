@@ -268,7 +268,7 @@ impl Demo {
                     "outcome": "partially_applied",
                     "added": [{"id":"claude-demo-sonnet"}, {"id":"gemini-demo-flash"}]
                 },
-                "held": {"codex-demo-pro": {"reason":"served_missing"}},
+                "held": {"codex-pro/codex-demo-pro": {"reason":"smoke_failed"}},
                 "core_upgrade": {"current":"v8.1.23","target":"v8.1.38"}
             }))
             .unwrap(),

@@ -107,6 +107,7 @@ pub struct Snapshot {
     pub known_models: HashMap<String, Vec<String>>,
     pub sdk_version: String,
     pub model_catalog: Option<files::ModelCatalog>,
+    pub catalog_check: Option<DateTime<Utc>>,
     pub update_result: Option<String>,
     pub activity: Activity,
     pub activity_error: Option<String>,
@@ -292,6 +293,21 @@ struct Server {
     api: Api,
 }
 
+impl Snapshot {
+    fn update_catalog(&mut self, catalog: Option<files::ModelCatalog>) {
+        if !self.running
+            || (self.catalog_check.is_some()
+                && catalog
+                    .as_ref()
+                    .and_then(|state| state.last_run.started_at.parse::<DateTime<Utc>>().ok())
+                    >= self.catalog_check)
+        {
+            self.catalog_check = None;
+        }
+        self.model_catalog = catalog;
+    }
+}
+
 struct Worker {
     check_pending: Arc<AtomicBool>,
     paths: Result<Paths, String>,
@@ -346,7 +362,8 @@ impl Worker {
     }
 
     fn emit(&mut self) {
-        self.snapshot.model_catalog = self.paths.as_ref().ok().and_then(files::model_catalog);
+        self.snapshot
+            .update_catalog(self.paths.as_ref().ok().and_then(files::model_catalog));
         if self.out.send(self.snapshot.clone()).is_err() {
             self.connected = false;
         }
@@ -442,7 +459,10 @@ impl Worker {
                 tokio::select! {
                     _ = self.interrupted.changed() => self.report("", false),
                     result = api.check_catalog() => match result {
-                        Ok(_) => self.report("", false),
+                        Ok(started) => {
+                            self.snapshot.catalog_check=Some(started);
+                            self.report("", false);
+                        }
                         Err(e) => self.report(format!("Catalog check failed. {e}"), true),
                     }
                 }
@@ -1034,6 +1054,25 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     use super::*;
+
+    #[test]
+    fn catalog_check_waits_for_requested_run() {
+        let mut snapshot = Snapshot {
+            running: true,
+            catalog_check: Some("2026-12-26T01:00:00Z".parse().unwrap()),
+            ..Default::default()
+        };
+        let state = |at: &str| {
+            serde_json::from_value(json!({
+            "version":2, "last_run":{"started_at":at,"finished_at":at,"outcome":"applied"}, "held":{}
+        })).unwrap()
+        };
+        snapshot.update_catalog(Some(state("2026-12-26T00:59:59Z")));
+        assert!(snapshot.catalog_check.is_some());
+        assert!(!snapshot.busy);
+        snapshot.update_catalog(Some(state("2026-12-26T01:00:00Z")));
+        assert!(snapshot.catalog_check.is_none());
+    }
 
     fn free_port() -> u16 {
         TcpListener::bind("127.0.0.1:0")

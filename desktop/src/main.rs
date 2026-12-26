@@ -318,9 +318,13 @@ impl Relay {
             .child(div().flex_1())
             .child(button(
                 "catalog-check",
-                "Check now",
+                if self.state.catalog_check.is_some() {
+                    "Checking…"
+                } else {
+                    "Check now"
+                },
                 "",
-                self.state.running && !self.state.busy,
+                self.state.running && !self.state.busy && self.state.catalog_check.is_none(),
                 |v, _, cx| v.send(Command::CheckCatalog, cx),
                 cx,
             ));

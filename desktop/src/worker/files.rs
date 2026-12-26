@@ -279,6 +279,8 @@ pub struct ModelCatalog {
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct CatalogRun {
+    #[serde(default)]
+    pub started_at: String,
     pub finished_at: String,
     pub outcome: String,
     pub added: Option<Vec<AddedModel>>,

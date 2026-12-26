@@ -198,15 +198,20 @@ impl Api {
         parse_auth_files(&reply)
     }
 
-    pub async fn check_catalog(&self) -> Result<Value, ApiError> {
-        self.call(
-            Method::POST,
-            "/relay/catalog-sync",
-            Key::Management,
-            None,
-            Duration::from_secs(300),
-        )
-        .await
+    pub async fn check_catalog(&self) -> Result<DateTime<Utc>, ApiError> {
+        let reply = self
+            .call(
+                Method::POST,
+                "/relay/catalog-sync",
+                Key::Management,
+                None,
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        reply["started_at"]
+            .as_str()
+            .and_then(|at| at.parse().ok())
+            .ok_or(ApiError::BadJson)
     }
 
     pub async fn relay_get(&self, path: &str) -> Result<Value, ApiError> {
