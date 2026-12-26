@@ -52,8 +52,10 @@ case "${0##*/} $1" in
         echo "103 1 client" ;;
     'lsof '*)
         echo "p100"
+        echo "f7"
         echo "n127.0.0.1:50001->127.0.0.1:$PORT"
         echo "p101"
+        echo "f9"
         echo "n127.0.0.1:$PORT->127.0.0.1:50001"
         case $(grep -c '^lsof ' "$LOG") in
             1)
@@ -63,7 +65,8 @@ case "${0##*/} $1" in
             2)
                 echo "p102"
                 echo "n127.0.0.1:18318->127.0.0.1:50003" ;;
-            3) ;;
+            3) echo "n127.0.0.1:$PORT->127.0.0.1:50004" ;;
+            4) ;;
             *) exit 2 ;;
         esac ;;
     'sleep '*) ;;
@@ -185,10 +188,10 @@ def verify(home, server):
     log = calls.read_text()
     assert "git push" in log and log.count("launchctl kickstart") == 2, log
     assert f"-iTCP:{server.server_port}" in log and "18318-18320" in log
-    assert log.count("lsof ") == 3 and log.count("sleep 5") == 2 and "-Fpn" in log, log
+    assert log.count("lsof ") == 4 and log.count("sleep 5") == 3 and "-Fpn" in log, log
     assert log.index("launchctl bootout") < log.index("failed-catalog") < log.index("launchctl bootstrap") < log.rindex("launchctl kickstart")
     assert not (home / "stopped").exists()
-    print("PASS drain waits for external client and gateway, ignores Relay keep-alive")
+    print("PASS drain waits for client, gateway and missing peer, ignores Relay keep-alive")
     print("PASS bootout precedes catalog restore, bootstrap follows full rollback")
     assert server.selected == ("/v1/messages", "claude-haiku-demo")
     assert (app / "marker").read_text() == "old"
