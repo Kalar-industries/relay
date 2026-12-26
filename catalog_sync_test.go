@@ -26,7 +26,7 @@ type syncFixture struct {
 	smokeBody                string
 	refreshes, smokes        []string
 	releases                 int
-	rejectFirst              bool
+	rejectFirst, unavailable bool
 }
 
 const baseClaude = `[{"id":"old"}]`
@@ -63,6 +63,10 @@ func newSyncFixture(t *testing.T) *syncFixture {
 				t.Error("missing catalog or invalid method")
 			}
 			f.refreshes = append(f.refreshes, string(raw))
+			if f.unavailable {
+				w.WriteHeader(503)
+				return
+			}
 			if f.rejectFirst {
 				f.rejectFirst = false
 				w.WriteHeader(502)
@@ -468,5 +472,20 @@ func TestCrashRecoveryHasOutcome(t *testing.T) {
 	state, err = readSyncState(f.dir, f.linked)
 	if err != nil || state.LastRun.Outcome != rolledBack || state.LastRun.FinishedAt.IsZero() {
 		t.Fatal(state, err)
+	}
+}
+
+func TestTransientRefreshDoesNotRejectNewModels(t *testing.T) {
+	f := newSyncFixture(t)
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"}]`})
+	f.unavailable = true
+	state := f.checkRun(t, fetchFailed)
+	if len(f.refreshes) != 1 || len(state.Held) != 0 || state.CoreUpgrade != nil || state.Files[generalFile].SHA256 != digest([]byte(f.files[generalFile])) {
+		t.Fatal(state, f.refreshes)
+	}
+	f.unavailable = false
+	state = f.checkRun(t, applied)
+	if len(f.refreshes) != 2 || !slices.Equal(f.smokes, []string{"/v1/messages new"}) || len(state.LastRun.Added) != 1 {
+		t.Fatal(state, f.refreshes, f.smokes)
 	}
 }
