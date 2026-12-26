@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
 )
 
 type syncFixture struct {
@@ -25,6 +27,7 @@ type syncFixture struct {
 	smokeCode                int
 	smokeBody                string
 	refreshes, smokes        []string
+	refreshed                bool
 	releases                 int
 	rejectFirst, unavailable bool
 }
@@ -73,10 +76,11 @@ func newSyncFixture(t *testing.T) *syncFixture {
 				io.WriteString(w, `{"catalogs":{"catalog":{"error":"invalid"},"codex-catalog":{},"devin-catalog":{}}}`)
 				return
 			}
+			f.refreshed = string(raw) != testModels(map[string]string{"claude": baseClaude})
 			io.WriteString(w, `{"catalogs":{"catalog":{"refreshed":true},"codex-catalog":{"refreshed":true},"devin-catalog":{"refreshed":true}}}`)
 		case "/v1/models":
 			served := f.before
-			if len(f.refreshes) > 0 && f.refreshes[len(f.refreshes)-1] != testModels(map[string]string{"claude": baseClaude}) {
+			if f.refreshed {
 				served = f.served
 			}
 			fmt.Fprintf(w, `{"data":%s}`, served)
@@ -498,5 +502,77 @@ func TestNewlyServedExistingEntryUsesSection(t *testing.T) {
 	state := f.checkRun(t, applied)
 	if !slices.Equal(f.smokes, []string{"/v1/messages old"}) || !slices.Equal(state.LastRun.Added, []modelRef{{"claude", "old"}}) {
 		t.Fatal(f.smokes, state.LastRun)
+	}
+}
+
+func TestSyncPrefixedAndAliasFailuresKeepCatalogHolds(t *testing.T) {
+	f := newSyncFixture(t)
+	registry := cliproxy.GlobalModelRegistry()
+	registry.RegisterClient(t.Name(), "claude", []*cliproxy.ModelInfo{{ID: "work/alias", OAuthAliasSource: "source"}})
+	t.Cleanup(func() { registry.UnregisterClient(t.Name()) })
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"},{"id":"source"}]`})
+	f.served = `[{"id":"old"},{"id":"work/new"},{"id":"work/alias"},{"id":"zzz-unmapped"}]`
+	f.smokeCode = 404
+	state := f.checkRun(t, partial)
+	if !slices.Equal(f.smokes, []string{"/v1/messages work/alias", "/v1/messages work/new"}) ||
+		len(state.Held) != 2 || state.Held[modelRef{"claude", "new"}].Reason != smokeFailed ||
+		state.Held[modelRef{"claude", "source"}].Reason != smokeFailed {
+		t.Fatal(state, f.smokes)
+	}
+	f.checkRun(t, unchanged)
+}
+
+func TestSyncOnlyChangedRoutesAreTested(t *testing.T) {
+	f := newSyncFixture(t)
+	f.before = "[]"
+	f.served = `[{"id":"old"},{"id":"unmapped"}]`
+	f.files[generalFile] = testModels(map[string]string{"claude": baseClaude, "gemini": `[{"id":"other"}]`})
+	f.smokeCode = 400
+	state := f.checkRun(t, applied)
+	if len(f.smokes) != 0 || len(state.Held) != 0 || len(state.LastRun.Added) != 2 {
+		t.Fatal(f.smokes, state.LastRun)
+	}
+}
+
+func TestSyncResumedJobUsesCurrentServedModels(t *testing.T) {
+	f := newSyncFixture(t)
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"}]`})
+	f.unavailable = true
+	f.checkRun(t, fetchFailed)
+	f.unavailable = false
+	f.before = f.served
+	f.smokeCode = 400
+	state := f.checkRun(t, applied)
+	if len(f.smokes) != 0 || len(state.LastRun.Added) != 0 || len(state.Held) != 0 {
+		t.Fatal(state, f.smokes)
+	}
+}
+
+func TestSyncPendingSurvivesMissingRoute(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		f := newSyncFixture(t)
+		f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"}]`})
+		f.served = `[{"id":"old"},{"id":"work/new"}]`
+		f.smokeCode = 429
+		f.checkRun(t, applied)
+		f.served = baseClaude
+		state := f.checkRun(t, unchanged)
+		if !slices.Equal(state.Pending, []modelRef{{"claude", "new"}}) || len(f.smokes) != 1 {
+			t.Fatal(state, f.smokes)
+		}
+		if remove {
+			f.files[generalFile] = testModels(map[string]string{"claude": baseClaude})
+			state = f.checkRun(t, applied)
+		} else {
+			f.served = `[{"id":"work/new"}]`
+			f.smokeCode = 200
+			state = f.checkRun(t, unchanged)
+			if !slices.Equal(f.smokes, []string{"/v1/messages work/new", "/v1/messages work/new"}) {
+				t.Fatal(f.smokes)
+			}
+		}
+		if len(state.Pending) != 0 {
+			t.Fatal(state)
+		}
 	}
 }
