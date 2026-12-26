@@ -12,6 +12,7 @@ fail() {
 data="$HOME/Library/Application Support/Relay"
 catalog="$data/catalog-sync"
 state="$catalog/state.json"
+attempts="$data/core-upgrade-attempts.json"
 app="$HOME/Applications/Relay.app"
 service="gui/$UID/com.kalar-industries.relay"
 
@@ -72,7 +73,7 @@ except BlockingIOError:
     fi
 fi
 
-signal=$(python3 -I - "$state" <<'PY'
+signal=$(python3 -I - "$state" "$attempts" "$1" <<'PY'
 import json, pathlib, re, sys
 path = pathlib.Path(sys.argv[1])
 state = json.loads(path.read_bytes()) if path.exists() else {}
@@ -89,14 +90,21 @@ else:
         return tuple(map(int, tag[1:].split(".")))
     if version(target) <= version(current):
         sys.exit("Target must be newer than the linked core")
-    print("UPGRADE_AVAILABLE", current, target)
+    attempts = pathlib.Path(sys.argv[2])
+    if attempts.exists() and version(target) <= version(json.loads(attempts.read_bytes())["failed_target"]):
+        print("UPGRADE_SKIPPED_FAILED_TARGET")
+    elif sys.argv[3] == "--apply":
+        sections = upgrade.get("sections") if upgrade.get("reason") == "unknown_section" else []
+        print("UPGRADE_AVAILABLE", current, target, json.dumps(sections))
+    else:
+        print("UPGRADE_AVAILABLE", current, target)
 PY
 )
 if [[ $1 == --check || $signal != UPGRADE_AVAILABLE\ * ]]; then
     echo "$signal"
     exit 0
 fi
-read -r _ current target <<<"$signal"
+read -r _ current target requested <<<"$signal"
 [[ $current == v8.* && $target == v8.* ]] || fail "major upgrade requires manual review"
 changes=$(git status --porcelain)
 [[ -z $changes ]] || fail "working tree is dirty"
@@ -121,6 +129,10 @@ rollback() {
     set +e
     if (( result != 0 )); then
         echo "core-upgrade: $phase failed" >&2
+        if [[ $phase == "live verification" || $phase == "unsupported target" ]]; then
+            printf '{"failed_target":"%s"}\n' "$target" >"$attempts.tmp" && mv "$attempts.tmp" "$attempts" ||
+                echo "Could not record failed target" >&2
+        fi
         if [[ -d $work/original.app ]]; then
             restore "$work"
         fi
@@ -144,8 +156,11 @@ go get "$module@$target"
 go mod tidy
 [[ $(go list -m -f '{{.Version}}' "$module") == "$target" ]] || fail "unexpected core version"
 phase="catalog sections"
-if ! go test -count=1 -run '^TestCatalogCoreSections$' . >"$work/sections" 2>&1; then
-    if grep -q LAUNCHER_UPDATE_NEEDED "$work/sections"; then
+if ! RELAY_REQUIRED_SECTIONS="$requested" go test -count=1 -run '^TestCatalogCoreSections$' . >"$work/sections" 2>&1; then
+    if grep -q TARGET_DOES_NOT_FIX "$work/sections"; then
+        phase="unsupported target"
+        sed -n 's/^.*TARGET_DOES_NOT_FIX/TARGET_DOES_NOT_FIX/p' "$work/sections" >&2
+    elif grep -q LAUNCHER_UPDATE_NEEDED "$work/sections"; then
         sed -n 's/^.*LAUNCHER_UPDATE_NEEDED/LAUNCHER_UPDATE_NEEDED/p' "$work/sections" >&2
     else
         echo "LAUNCHER_UPDATE_NEEDED" >&2
@@ -246,17 +261,32 @@ while time.monotonic() < deadline:
 else:
     sys.exit("Relay did not serve the expected core and model")
 
-model = next((m for m in ids if "claude" in m.lower() and "haiku" in m.lower()), ids[0])
-claude = "claude" in model.lower()
-route = "/v1/messages" if claude else "/v1/chat/completions"
-reply = request("POST", route, client, {
-    "model": model, "max_tokens": 1,
-    "messages": [{"role": "user", "content": "Hi"}],
-}, timeout=90)
-if (claude and reply.get("type") != "message") or (not claude and not reply.get("choices")):
+chat = [m for m in ids if not any(kind in m.lower() for kind in ("embed", "image", "tts"))]
+messages = [{"role": "user", "content": "Hi"}]
+haiku = next((m for m in chat if "claude" in m.lower() and "haiku" in m.lower()), None)
+gpt = next((m for m in chat if "gpt" in m.lower() or "codex" in m.lower()), None)
+gemini = next((m for m in chat if "gemini" in m.lower()), None)
+if haiku:
+    reply = request("POST", "/v1/messages", client, {
+        "model": haiku, "max_tokens": 1, "messages": messages,
+    }, timeout=90)
+    valid = reply.get("type") == "message"
+elif gpt:
+    reply = request("POST", "/v1/responses", client, {
+        "model": gpt, "input": "Hi", "max_output_tokens": 16,
+    }, timeout=90)
+    valid = reply.get("output")
+elif gemini:
+    reply = request("POST", "/v1/chat/completions", client, {
+        "model": gemini, "max_tokens": 1, "messages": messages,
+    }, timeout=90)
+    valid = reply.get("choices")
+else:
+    sys.exit("No supported chat model available")
+if not valid:
     sys.exit("Live message failed")
 
-previous = json.loads(pathlib.Path(sys.argv[3]).read_bytes())["core_upgrade"]
+previous = json.loads(pathlib.Path(sys.argv[3]).read_bytes()).get("core_upgrade") or {}
 started = request("POST", "/relay/catalog-sync", admin)["started_at"]
 deadline = time.monotonic() + 600
 while time.monotonic() < deadline:
@@ -269,9 +299,11 @@ else:
 if state["core"]["linked"] != sys.argv[2] or state["core_upgrade"] is not None:
     sys.exit("Core upgrade still needed")
 for key, hold in state["held"].items():
-    if (hold.get("id", key) in (previous.get("model_ids") or [])
-            or hold["section"] in (previous.get("sections") or [])):
-        sys.exit("A model or section from the upgrade request is still held")
+    if hold.get("id", key) in (previous.get("model_ids") or []):
+        sys.exit("A model from the upgrade request is still held")
+if previous.get("reason") == "unknown_section":
+    if set(previous.get("sections") or []).intersection(state.get("unknown_sections") or []):
+        sys.exit("A requested section is still unknown")
 PY
 
 phase="commit"

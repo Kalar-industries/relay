@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -44,6 +46,16 @@ func TestCatalogCoreSections(t *testing.T) {
 		}
 		return false
 	})
+	if requested := os.Getenv("RELAY_REQUIRED_SECTIONS"); requested != "" {
+		var required []string
+		if err := json.Unmarshal([]byte(requested), &required); err != nil {
+			t.Fatal(err)
+		}
+		missing := slices.DeleteFunc(required, func(s string) bool { return slices.Contains(sections, s) })
+		if len(missing) != 0 {
+			t.Fatalf("TARGET_DOES_NOT_FIX %s", strings.Join(missing, " "))
+		}
+	}
 	known := append(slices.Clone(requiredSections), "devin")
 	slices.Sort(known)
 	slices.Sort(sections)
