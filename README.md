@@ -55,7 +55,7 @@ Turn off **Automatic priority** and expand a sign-in to edit values with **+** a
 
 ## Usage, request health, and resets
 
-**Settings** shows the linked CLIProxyAPI SDK version from the launcher's Go build information. **Check for updates** contacts the official GitHub release API only when selected. It reports the installed and latest stable versions or an error. It never installs an update.
+**Settings** shows the linked CLIProxyAPI SDK version from the launcher's Go build information. **Check for updates** queries the GitHub release API on demand. **Model catalog** shows the latest hourly check, new models and held models. Select **Check now** to run a check. See [Model catalog sync](docs/catalog-sync.md) for the automatic release check and host upgrade schedule.
 
 On **Overview**, **Last used** shows the account for the last completed request. **Likely next** uses current priority to predict the next account. Model support, cooldowns, and session affinity can change the route. Expand a sign-in in **Accounts** for the weekly forecast and reset time. Estimates assume the current window's average rate continues. Missing reset clocks, elapsed resets, and insufficient data stay unknown. Account headers show the remaining weekly and five-hour quotas and the time to reset. Claude cards also show Opus and Fable limits when reported. Missing or expired windows show no balance. API cards have no provider quota.
 

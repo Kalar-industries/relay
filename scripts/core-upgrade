@@ -1,0 +1,170 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+
+fail() {
+    echo "core-upgrade: $*" >&2
+    exit 1
+}
+
+[[ $# == 1 && ( $1 == --check || $1 == --apply ) ]] || fail "use --check or --apply"
+data="$HOME/Library/Application Support/Relay"
+state="$data/catalog-sync/state.json"
+if [[ $1 == --apply ]]; then
+    lock=$(git rev-parse --git-path relay-core-upgrade.lock)
+    exec 9>"$lock"
+    python3 -I -c 'import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit("Another core upgrade is running")'
+fi
+
+signal=$(python3 -I - "$state" <<'PY'
+import json, pathlib, re, sys
+path = pathlib.Path(sys.argv[1])
+state = json.loads(path.read_bytes()) if path.exists() else {}
+upgrade = state.get("core_upgrade") if state.get("version") == 2 else None
+if not upgrade:
+    print("NO_UPGRADE_NEEDED")
+elif not upgrade.get("target"):
+    print("UPGRADE_WAITING_FOR_RELEASE")
+else:
+    current, target = upgrade["current"], upgrade["target"]
+    def version(tag):
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+            sys.exit("Invalid release tag")
+        return tuple(map(int, tag[1:].split(".")))
+    if version(target) <= version(current):
+        sys.exit("Target must be newer than the linked core")
+    print("UPGRADE_AVAILABLE", current, target)
+PY
+)
+if [[ $1 == --check || $signal != UPGRADE_AVAILABLE\ * ]]; then
+    echo "$signal"
+    exit 0
+fi
+read -r _ current target <<<"$signal"
+[[ $current == v8.* && $target == v8.* ]] || fail "major upgrade requires manual review"
+changes=$(git status --porcelain)
+[[ -z $changes ]] || fail "working tree is dirty"
+before=$(git rev-parse HEAD)
+app="$HOME/Applications/Relay.app"
+service="gui/$UID/com.kalar-industries.relay"
+module=github.com/router-for-me/CLIProxyAPI/v8
+[[ -d $app && ! -L $app ]] || fail "installed Relay.app missing"
+work=$(mktemp -d "$HOME/Applications/.relay-upgrade.XXXXXXXX")
+phase="git pull"
+rollback() {
+    result=$?
+    trap - EXIT INT TERM HUP
+    set +e
+    if (( result != 0 )); then
+        echo "core-upgrade: $phase failed" >&2
+        if [[ -d $work/original.app ]]; then
+            if [[ -d $app ]]; then
+                mv "$app" "$work/failed.app" || fail "restore backup at $work/original.app"
+            fi
+            mv "$work/backup.app" "$app" || fail "restore backup at $work/original.app"
+            launchctl kickstart -k "$service" || echo "Could not restart restored Relay" >&2
+        fi
+        git reset --hard "$before" || echo "Could not restore $before" >&2
+    fi
+    rm -rf "$work"
+    exit "$result"
+}
+trap rollback EXIT
+trap 'exit 1' INT TERM HUP
+
+git pull --ff-only
+phase="dependency update"
+linked=$(go list -m -f '{{.Version}}' "$module")
+[[ $linked == "$current" || $linked == "$target" ]] || fail "checkout and running core differ"
+go get "$module@$target"
+go mod tidy
+[[ $(go list -m -f '{{.Version}}' "$module") == "$target" ]] || fail "unexpected core version"
+phase="tests"
+go test ./...
+phase="desktop build"
+CARGO_BUILD_JOBS=2 nice -n 10 make desktop
+ditto dist/Relay.app "$work/new.app"
+codesign --verify --deep --strict "$work/new.app"
+phase="backup"
+ditto "$app" "$work/backup.app"
+cp "$state" "$work/before.json"
+phase="connection drain"
+deadline=$((SECONDS + 600))
+while :; do
+    if lsof -nP -a -iTCP:18318-18320 -sTCP:ESTABLISHED -Fp >"$work/connections" 2>"$work/errors"; then
+        (( SECONDS < deadline )) || fail "connections still active after 10 minutes"
+        sleep 5
+    else
+        [[ $? == 1 && ! -s $work/errors && ! -s $work/connections ]] || fail "cannot inspect connections"
+        break
+    fi
+done
+
+phase="app swap"
+mv "$app" "$work/original.app"
+mv "$work/new.app" "$app"
+launchctl kickstart -k "$service"
+phase="live verification"
+python3 -I - "$data" "$target" "$work/before.json" <<'PY'
+import http.client, json, pathlib, sys, time
+
+data = pathlib.Path(sys.argv[1])
+config = json.loads((data / "config.yaml").read_bytes())
+port = int(config["server"]["port"])
+admin = config["management"]["secret-key"]
+client = (pathlib.Path.home() / ".local/share/private-proxy/client/api-key").read_text().strip()
+
+def request(method, route, key, payload=None, timeout=30):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    if route == "/v1/messages":
+        headers["anthropic-version"] = "2023-06-01"
+    try:
+        conn.request(method, route, json.dumps(payload) if payload else None, headers)
+        res = conn.getresponse()
+        if not 200 <= res.status < 300:
+            raise RuntimeError(f"{route} HTTP {res.status}")
+        return json.load(res)
+    finally:
+        conn.close()
+
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline:
+    try:
+        if request("GET", "/relay/version", admin, timeout=3)["sdk_version"] == sys.argv[2]:
+            models = request("GET", "/v1/models", client, timeout=3)
+            if any(m["id"] == "claude-haiku-5-5" for m in models["data"]):
+                break
+    except (OSError, http.client.HTTPException, RuntimeError):
+        pass
+    time.sleep(1)
+else:
+    sys.exit("Relay did not serve the expected core and model")
+reply = request("POST", "/v1/messages", client, {
+    "model": "claude-haiku-5-5", "max_tokens": 1,
+    "messages": [{"role": "user", "content": "Hi"}],
+}, timeout=90)
+if reply.get("type") != "message":
+    sys.exit("Live message failed")
+run = request("POST", "/relay/catalog-sync", admin, timeout=600)
+state = json.loads((data / "catalog-sync/state.json").read_bytes())
+previous = json.loads(pathlib.Path(sys.argv[3]).read_bytes())
+pending = {item["id"] for item in state.get("pending", [])}
+if (pending.intersection(previous["held"]) or run["outcome"] not in ("applied", "unchanged") or state["core"]["linked"] != sys.argv[2]
+        or state["last_run"]["finished_at"] != run["finished_at"]
+        or state["held"] or state["core_upgrade"]):
+    sys.exit("Catalog check failed or core upgrade still needed")
+PY
+
+phase="commit"
+git add -- go.mod go.sum
+if ! git diff --cached --quiet; then
+    git commit -m "chore(deps): bump CLIProxyAPI to $target" -- go.mod go.sum
+fi
+phase="push"
+git push

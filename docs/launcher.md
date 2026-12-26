@@ -38,7 +38,7 @@ An unauthenticated GET to `http://127.0.0.1:18327/v1/models` must return 401. Us
 - The launcher suppresses SDK logrus output because the SDK logs OAuth state in status URLs. Treat stdout and stderr as private. Startup failures go to stderr.
 - Use a separate random management secret. The account priority job needs local management access. The launcher exposes the required routes, including the privileged API call endpoint. Never distribute the management secret to clients. The desktop app runs the priority job. The standalone launcher does not schedule it.
 - Use the management API to start Claude or Codex sign-in. The callback listener accepts only the expected local path and state. The tests exercise cancellation. Verify a successful login, token refresh, and a real streamed response with a dedicated test account before migration.
-- The SDK can initiate outbound provider and update traffic. The local model flag uses embedded catalogs unless you supply local files. It does not isolate the process from the network.
+- The SDK can initiate outbound provider and update traffic. The local model flag enables hourly catalog checks. Set `RELAY_CATALOG_SYNC=off` to disable these checks for offline fixtures. Other SDK traffic can still occur.
 - User-level file permissions cannot stop other unrestricted programs running as the same macOS user.
 
 ## Update and rollback
@@ -82,4 +82,4 @@ To rotate the client key, quit Relay and run `"$launcher" -config "$config" -rot
 
 ## Local model catalogs
 
-For local overrides, create a private `catalog-sync` directory next to the configuration file. Supply all three files, `models.json`, `codex_client_models.json`, and `devin_models.json`. Set directory mode 0700 and file mode 0600. Restart Relay after initial setup. Use the management key on loopback to request `POST /v8/management/models/refresh` after updates. Keep this route off remote gateways.
+Use `-local-model` to let Relay manage its catalogs. The launcher needs a client key and the original management secret for loopback checks. See [Model catalog sync](catalog-sync.md) for the update process, state file and host schedule. Keep both `POST /relay/catalog-sync` and `POST /v8/management/models/refresh` off remote gateways.
