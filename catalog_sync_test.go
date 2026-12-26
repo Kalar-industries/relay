@@ -122,7 +122,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 
 func (f *syncFixture) checkRun(t *testing.T, want runOutcome) syncState {
 	t.Helper()
-	got, err := f.run(t.Context())
+	got, err := f.check(t.Context(), time.Now().UTC())
 	if err != nil || got.Outcome != want {
 		t.Fatalf("want %s got %+v, %v", want, got, err)
 	}

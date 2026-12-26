@@ -138,12 +138,12 @@ func serve(snap *snapshot, lifetime io.Reader, catalogs *catalogSync) error {
 		installFeatures(engine, snap, base.AuthManager, history)
 		if catalogs != nil {
 			engine.POST("/relay/catalog-sync", func(c *gin.Context) {
-				result, err := catalogs.run(ctx)
-				if err != nil {
-					c.AbortWithStatus(500)
+				check, alreadyRunning := catalogs.start(ctx)
+				if check == nil {
+					c.AbortWithStatus(503)
 					return
 				}
-				c.JSON(200, result)
+				c.JSON(202, gin.H{"started_at": check.startedAt, "already_running": alreadyRunning})
 			})
 		}
 	})

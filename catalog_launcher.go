@@ -61,13 +61,16 @@ func prepareCatalogSync(snap *snapshot) (*catalogSync, error) {
 
 func (s *catalogSync) schedule(ctx context.Context) {
 	for ctx.Err() == nil {
-		if _, err := s.run(ctx); err != nil && ctx.Err() == nil {
-			fmt.Fprintln(os.Stderr, "Cannot update local catalog files:", withoutPath(err))
-		}
+		s.start(ctx)
 		select {
 		case <-ctx.Done():
-			return
 		case <-time.After(time.Hour + rand.N(2*time.Minute) - time.Minute):
 		}
+	}
+	s.mu.Lock()
+	check := s.running
+	s.mu.Unlock()
+	if check != nil {
+		<-check.done
 	}
 }

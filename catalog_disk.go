@@ -99,6 +99,10 @@ func finishSwap(dir string) error {
 }
 
 func recoverCatalogs(dir string) (bool, error) {
+	return restoreCatalogs(dir, true)
+}
+
+func restoreCatalogs(dir string, restoreState bool) (bool, error) {
 	if err := os.RemoveAll(filepath.Join(dir, ".staging")); err != nil {
 		return false, err
 	}
@@ -131,12 +135,14 @@ func recoverCatalogs(dir string) (bool, error) {
 			}
 		}
 	}
-	raw, err := readPrivate(filepath.Join(backup, "state.json"))
-	if err == nil {
-		err = writePrivateAtomic(filepath.Join(dir, "state.json"), raw)
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
+	if restoreState {
+		raw, err := readPrivate(filepath.Join(backup, "state.json"))
+		if err == nil {
+			err = writePrivateAtomic(filepath.Join(dir, "state.json"), raw)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
 	}
 	return emptyErr != nil, finishSwap(dir)
 }

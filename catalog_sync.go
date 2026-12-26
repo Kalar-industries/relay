@@ -10,27 +10,47 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 type catalogSync struct {
 	dir, linked string
 	api         catalogAPI
 	upstream    *http.Client
-	flight      singleflight.Group
+	mu          sync.Mutex
+	running     *catalogCheck
 }
 
-func (s *catalogSync) run(ctx context.Context) (runRecord, error) {
-	v, err, _ := s.flight.Do("sync", func() (any, error) { return s.check(ctx) })
-	if err != nil {
-		return runRecord{}, err
+type catalogCheck struct {
+	startedAt time.Time
+	done      chan struct{}
+}
+
+func (s *catalogSync) start(ctx context.Context) (*catalogCheck, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running != nil {
+		return s.running, true
 	}
-	return v.(runRecord), nil
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	check := &catalogCheck{startedAt: time.Now().UTC(), done: make(chan struct{})}
+	s.running = check
+	go func() {
+		if _, err := s.check(ctx, check.startedAt); err != nil && ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "Cannot update local catalog files:", withoutPath(err))
+		}
+		s.mu.Lock()
+		s.running = nil
+		close(check.done)
+		s.mu.Unlock()
+	}()
+	return check, false
 }
 
-func (s *catalogSync) check(ctx context.Context) (runRecord, error) {
+func (s *catalogSync) check(ctx context.Context, startedAt time.Time) (runRecord, error) {
 	if err := privateCatalogDir(s.dir); err != nil {
 		return runRecord{}, err
 	}
@@ -46,7 +66,7 @@ func (s *catalogSync) check(ctx context.Context) (runRecord, error) {
 	if err != nil {
 		return runRecord{}, err
 	}
-	state.LastRun = runRecord{StartedAt: time.Now().UTC()}
+	state.LastRun = runRecord{StartedAt: startedAt}
 	if restored {
 		if _, err = s.api.refresh(ctx); err != nil {
 			return runRecord{}, err
@@ -259,7 +279,7 @@ func (j *catalogRun) stage(held holds) (bool, error) {
 
 func (j *catalogRun) rollback(ctx context.Context) error {
 	j.swapped = false
-	restored, err := recoverCatalogs(j.dir)
+	restored, err := restoreCatalogs(j.dir, false)
 	if err != nil {
 		return err
 	}
