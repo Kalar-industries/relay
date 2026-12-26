@@ -83,4 +83,4 @@ Success requires a null `core_upgrade` and no remaining hold on any ID in the pr
 
 The script commits and pushes the module changes after verification. If any step fails after the swap, the script stops the service, restores the previous app and catalogs, reloads the service, and restores the checkout.
 
-If the target lacks a requested section or fails live verification, the script records the release in `~/Library/Application Support/Relay/core-upgrade-attempts.json`. Both commands skip that release and older releases. Only the launcher writes `catalog-sync/state.json`.
+If the target lacks a requested section or fails live verification, the script records the release in `~/Library/Application Support/Relay/core-upgrade-attempts.json`. A missing section skips that release at once. A live-verification failure may be transient, so the release is skipped after its second failure. Older releases are always skipped. If the restored app cannot be reloaded, the script still resets the checkout, keeps the backup under `~/Applications/.relay-upgrade.*`, and the relay watchdog reloads the launch agent. Only the launcher writes `catalog-sync/state.json`.
