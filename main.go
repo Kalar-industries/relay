@@ -239,6 +239,10 @@ func (s *snapshot) changed() bool {
 }
 
 func readPrivate(path string) ([]byte, error) {
+	return readPrivateLimit(path, maxConfigBytes)
+}
+
+func readPrivateLimit(path string, limit int) ([]byte, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, withoutPath(err)
@@ -251,9 +255,9 @@ func readPrivate(path string) ([]byte, error) {
 	if err = private(info, false); err != nil {
 		return nil, err
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
-	if err == nil && len(raw) > maxConfigBytes {
-		err = fmt.Errorf("larger than %d bytes", maxConfigBytes)
+	raw, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
+	if err == nil && len(raw) > limit {
+		err = fmt.Errorf("larger than %d bytes", limit)
 	}
 	return raw, withoutPath(err)
 }
