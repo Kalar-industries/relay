@@ -222,14 +222,10 @@ func (j *catalogRun) prepare(ctx context.Context) (runOutcome, error) {
 }
 
 func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
-	if j.swapped {
-		before, err := j.api.served(ctx)
-		if err != nil {
-			return fetchFailed, err
+	if !j.swapped {
+		if outcome, err := j.prepare(ctx); err != nil {
+			return outcome, err
 		}
-		j.before = before
-	} else if outcome, err := j.prepare(ctx); err != nil {
-		return outcome, err
 	}
 	j.unverified = nil
 	for pass := 0; ; pass++ {

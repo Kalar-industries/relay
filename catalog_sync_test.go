@@ -543,7 +543,7 @@ func TestSyncOnlyChangedRoutesAreTested(t *testing.T) {
 	}
 }
 
-func TestSyncResumedJobUsesCurrentServedModels(t *testing.T) {
+func TestSyncResumedJobSmokesModelsTheLostRefreshPublished(t *testing.T) {
 	f := newSyncFixture(t)
 	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"}]`})
 	f.unavailable = true
@@ -551,9 +551,12 @@ func TestSyncResumedJobUsesCurrentServedModels(t *testing.T) {
 	f.unavailable = false
 	f.before = f.served
 	f.smokeCode = 400
-	state := f.checkRun(t, applied)
-	if len(f.smokes) != 0 || len(state.LastRun.Added) != 0 || len(state.Held) != 0 {
-		t.Fatal(state, f.smokes)
+	state := f.checkRun(t, partial)
+	if !slices.Equal(f.smokes, []string{"/v1/messages new"}) {
+		t.Fatal(f.smokes)
+	}
+	if _, held := state.Held[modelRef{"claude", "new"}]; !held {
+		t.Fatal(state.Held)
 	}
 }
 
