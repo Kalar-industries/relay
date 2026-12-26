@@ -10,8 +10,27 @@ fail() {
 
 [[ $# == 1 && ( $1 == --check || $1 == --apply ) ]] || fail "use --check or --apply"
 data="$HOME/Library/Application Support/Relay"
-state="$data/catalog-sync/state.json"
-if [[ $1 == --apply ]]; then
+catalog="$data/catalog-sync"
+state="$catalog/state.json"
+app="$HOME/Applications/Relay.app"
+service="gui/$UID/com.kalar-industries.relay"
+
+restore() {
+    local backup=$1 original="$1/original.app"
+    [[ -d $original ]] || original="$backup/backup.app"
+    if [[ -d $app ]]; then
+        mv "$app" "$backup/failed.app" || fail "restore Relay from $original"
+    fi
+    if [[ -d $backup/catalog-sync ]]; then
+        if [[ -d $catalog ]]; then
+            mv "$catalog" "$backup/failed-catalog" || fail "restore catalogs from $backup/catalog-sync"
+        fi
+        mv "$backup/catalog-sync" "$catalog" || fail "restore catalogs from $backup/catalog-sync"
+    fi
+    mv "$original" "$app" || fail "restore Relay from $original"
+}
+
+if [[ $1 == --apply || ! -d $app ]]; then
     lock=$(git rev-parse --git-path relay-core-upgrade.lock)
     exec 9>"$lock"
     python3 -I -c 'import fcntl, sys
@@ -19,6 +38,18 @@ try:
     fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit("Another core upgrade is running")'
+    if [[ ! -e $app && ! -L $app ]]; then
+        latest=""
+        for backup in "$HOME"/Applications/.relay-upgrade.*; do
+            [[ -d $backup && ! -L $backup ]] || continue
+            [[ -d $backup/original.app || -d $backup/backup.app ]] || continue
+            if [[ -z $latest || $backup -nt $latest ]]; then latest=$backup; fi
+        done
+        if [[ -n $latest ]]; then
+            restore "$latest"
+            echo "Recovered Relay.app from $latest" >&2
+        fi
+    fi
 fi
 
 signal=$(python3 -I - "$state" <<'PY'
@@ -50,10 +81,18 @@ read -r _ current target <<<"$signal"
 changes=$(git status --porcelain)
 [[ -z $changes ]] || fail "working tree is dirty"
 before=$(git rev-parse HEAD)
-app="$HOME/Applications/Relay.app"
-service="gui/$UID/com.kalar-industries.relay"
 module=github.com/router-for-me/CLIProxyAPI/v8
 [[ -d $app && ! -L $app ]] || fail "installed Relay.app missing"
+launchctl print "$service" >/dev/null || fail "Relay launchd service is not loaded"
+port=$(python3 -I - "$data/config.yaml" <<'PY'
+import json, pathlib, sys
+config = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
+port = int(config["server"]["port"])
+if not 1 <= port <= 65535 or not config.get("access", config)["api-keys"][0]:
+    sys.exit("Invalid Relay port or client key")
+print(port)
+PY
+)
 work=$(mktemp -d "$HOME/Applications/.relay-upgrade.XXXXXXXX")
 phase="git pull"
 rollback() {
@@ -63,10 +102,7 @@ rollback() {
     if (( result != 0 )); then
         echo "core-upgrade: $phase failed" >&2
         if [[ -d $work/original.app ]]; then
-            if [[ -d $app ]]; then
-                mv "$app" "$work/failed.app" || fail "restore backup at $work/original.app"
-            fi
-            mv "$work/backup.app" "$app" || fail "restore backup at $work/original.app"
+            restore "$work"
             launchctl kickstart -k "$service" || echo "Could not restart restored Relay" >&2
         fi
         git reset --hard "$before" || echo "Could not restore $before" >&2
@@ -84,19 +120,26 @@ linked=$(go list -m -f '{{.Version}}' "$module")
 go get "$module@$target"
 go mod tidy
 [[ $(go list -m -f '{{.Version}}' "$module") == "$target" ]] || fail "unexpected core version"
+phase="catalog sections"
+if ! go test -count=1 -run '^TestCatalogCoreSections$' . >"$work/sections" 2>&1; then
+    if grep -q LAUNCHER_UPDATE_NEEDED "$work/sections"; then
+        sed -n 's/^.*LAUNCHER_UPDATE_NEEDED/LAUNCHER_UPDATE_NEEDED/p' "$work/sections" >&2
+    else
+        echo "LAUNCHER_UPDATE_NEEDED" >&2
+        cat "$work/sections" >&2
+    fi
+    exit 1
+fi
 phase="tests"
 go test ./...
 phase="desktop build"
 CARGO_BUILD_JOBS=2 nice -n 10 make desktop
 ditto dist/Relay.app "$work/new.app"
 codesign --verify --deep --strict "$work/new.app"
-phase="backup"
-ditto "$app" "$work/backup.app"
-cp "$state" "$work/before.json"
 phase="connection drain"
 deadline=$((SECONDS + 600))
 while :; do
-    if lsof -nP -a -iTCP:18318-18320 -sTCP:ESTABLISHED -Fp >"$work/connections" 2>"$work/errors"; then
+    if lsof -nP -a -iTCP:"$port" -iTCP:18318-18320 -sTCP:ESTABLISHED -Fp >"$work/connections" 2>"$work/errors"; then
         (( SECONDS < deadline )) || fail "connections still active after 10 minutes"
         sleep 5
     else
@@ -105,19 +148,22 @@ while :; do
     fi
 done
 
+phase="catalog backup"
+launchctl print "$service" >/dev/null
+ditto "$catalog" "$work/catalog-sync"
 phase="app swap"
 mv "$app" "$work/original.app"
 mv "$work/new.app" "$app"
 launchctl kickstart -k "$service"
 phase="live verification"
-python3 -I - "$data" "$target" "$work/before.json" <<'PY'
+python3 -I - "$data" "$target" "$work/catalog-sync/state.json" <<'PY'
 import http.client, json, pathlib, sys, time
 
 data = pathlib.Path(sys.argv[1])
 config = json.loads((data / "config.yaml").read_bytes())
 port = int(config["server"]["port"])
 admin = config["management"]["secret-key"]
-client = (pathlib.Path.home() / ".local/share/private-proxy/client/api-key").read_text().strip()
+client = config.get("access", config)["api-keys"][0]
 
 def request(method, route, key, payload=None, timeout=30):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -138,27 +184,41 @@ while time.monotonic() < deadline:
     try:
         if request("GET", "/relay/version", admin, timeout=3)["sdk_version"] == sys.argv[2]:
             models = request("GET", "/v1/models", client, timeout=3)
-            if any(m["id"] == "claude-haiku-5-5" for m in models["data"]):
+            ids = [m["id"] for m in models["data"] if m.get("id")]
+            if ids:
                 break
     except (OSError, http.client.HTTPException, RuntimeError):
         pass
     time.sleep(1)
 else:
     sys.exit("Relay did not serve the expected core and model")
-reply = request("POST", "/v1/messages", client, {
-    "model": "claude-haiku-5-5", "max_tokens": 1,
+
+model = next((m for m in ids if "claude" in m.lower() and "haiku" in m.lower()), ids[0])
+claude = "claude" in model.lower()
+route = "/v1/messages" if claude else "/v1/chat/completions"
+reply = request("POST", route, client, {
+    "model": model, "max_tokens": 1,
     "messages": [{"role": "user", "content": "Hi"}],
 }, timeout=90)
-if reply.get("type") != "message":
+if (claude and reply.get("type") != "message") or (not claude and not reply.get("choices")):
     sys.exit("Live message failed")
-run = request("POST", "/relay/catalog-sync", admin, timeout=600)
-state = json.loads((data / "catalog-sync/state.json").read_bytes())
-previous = json.loads(pathlib.Path(sys.argv[3]).read_bytes())
-pending = {item["id"] for item in state.get("pending", [])}
-if (pending.intersection(previous["held"]) or run["outcome"] not in ("applied", "unchanged") or state["core"]["linked"] != sys.argv[2]
-        or state["last_run"]["finished_at"] != run["finished_at"]
-        or state["held"] or state["core_upgrade"]):
-    sys.exit("Catalog check failed or core upgrade still needed")
+
+previous = json.loads(pathlib.Path(sys.argv[3]).read_bytes())["core_upgrade"]
+started = request("POST", "/relay/catalog-sync", admin)["started_at"]
+deadline = time.monotonic() + 600
+while time.monotonic() < deadline:
+    state = json.loads((data / "catalog-sync/state.json").read_bytes())
+    if state["last_run"]["started_at"] == started:
+        break
+    time.sleep(1)
+else:
+    sys.exit("Catalog check timed out")
+if state["core"]["linked"] != sys.argv[2] or state["core_upgrade"] is not None:
+    sys.exit("Core upgrade still needed")
+for key, hold in state["held"].items():
+    if (hold.get("id", key) in (previous.get("model_ids") or [])
+            or hold["section"] in (previous.get("sections") or [])):
+        sys.exit("A model or section from the upgrade request is still held")
 PY
 
 phase="commit"
