@@ -21,6 +21,11 @@ case "${0##*/} $1" in
     'go get') touch "$HOME/updated" ;;
     'go list') if [[ -f $HOME/updated ]]; then echo v8.1.38; else echo v8.1.23; fi ;;
     'go test')
+        if [[ ${RELAY_REQUIRED_SECTIONS:-} == '["future"]' && $* == *TestCatalogCoreSections* ]]; then
+            [[ -f $HOME/updated ]] || exit 2
+            echo '    catalog_sections_test.go:1: TARGET_DOES_NOT_FIX future'
+            exit 1
+        fi
         if [[ -n ${DRIFT:-} && $* == *TestCatalogCoreSections* ]]; then
             echo '    catalog_sections_test.go:1: LAUNCHER_UPDATE_NEEDED future'
             exit 1
@@ -62,7 +67,11 @@ case "${0##*/} $1" in
             *) exit 2 ;;
         esac ;;
     'sleep '*) ;;
-    'ditto '*) cp -R "$1" "$2" ;;
+    'ditto '*)
+        if [[ -n ${CLEAR_SIGNAL:-} && $1 == */catalog-sync ]]; then
+            echo '{"version":2,"core_upgrade":null}' > "$1/state.json"
+        fi
+        cp -R "$1" "$2" ;;
 esac
 """
 
@@ -79,10 +88,17 @@ class Proxy(BaseHTTPRequestHandler):
             reply = {"sdk_version": "v8.1.38"}
         elif self.path == "/v1/models":
             reply = {"data": [{"id": model} for model in self.server.models]}
-        elif self.path in ("/v1/messages", "/v1/chat/completions"):
+        elif self.path in ("/v1/messages", "/v1/chat/completions", "/v1/responses"):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            self.server.selected = payload["model"]
-            reply = {"type": "message", "choices": [{}]}
+            self.server.selected = self.path, payload["model"]
+            if self.path == "/v1/responses":
+                assert payload.get("input") and payload["max_output_tokens"] == 16
+                reply = {"object": "response", "output": [{}]}
+            else:
+                assert payload.get("messages")
+                if self.path == "/v1/messages":
+                    assert self.headers.get("anthropic-version")
+                reply = {"type": "message", "choices": [{}]}
         elif self.path == "/relay/catalog-sync":
             status = 202
             reply = {"started_at": "2026-12-26T01:00:00Z", "already_running": True}
@@ -92,6 +108,7 @@ class Proxy(BaseHTTPRequestHandler):
             (catalog / "extra").write_text("new")
             (catalog / "state.json").write_text(json.dumps({
                 "version": 2, "core": {"linked": "v8.1.38"},
+                "unknown_sections": self.server.unknown,
                 "held": self.server.held, "core_upgrade": self.server.upgrade,
                 "last_run": {**reply, "outcome": "partially_applied", "finished_at": "2026-12-26T01:00:01Z"},
             }))
@@ -160,7 +177,8 @@ def verify(home, server):
     assert not list(app.parent.glob(".relay-upgrade.*"))
     print("PASS newest backup recovery, stale backup cleanup and unloaded service preflight")
 
-    server.models = ["fallback", "claude-haiku-demo"]
+    server.unknown = []
+    server.models = ["gpt-image-1", "gpt-chat", "claude-haiku-demo"]
     server.upgrade = None
     server.held = {"unrelated/id": {"section": "unrelated", "id": "id"}}
     run(ok=False, PUSH_FAIL="1")
@@ -172,27 +190,61 @@ def verify(home, server):
     assert not (home / "stopped").exists()
     print("PASS drain waits for external client and gateway, ignores Relay keep-alive")
     print("PASS bootout precedes catalog restore, bootstrap follows full rollback")
-    assert server.selected == "claude-haiku-demo"
+    assert server.selected == ("/v1/messages", "claude-haiku-demo")
     assert (app / "marker").read_text() == "old"
     assert {p.name: p.read_bytes() for p in catalog.iterdir()} == original
     print("PASS configured port and key, Haiku selection, full rollback on push failure")
 
-    for held, signal in [({"other/new": {"section": "other", "id": "new"}}, None),
-                         ({"claude/id": {"section": "claude", "id": "id"}}, None),
-                         ({}, upgrade)]:
-        server.held, server.upgrade = held, signal
+    attempts = data / "core-upgrade-attempts.json"
+    state = catalog / "state.json"
+
+    def request_upgrade(**changes):
+        state.write_text(json.dumps({"version": 2, "core_upgrade": upgrade | changes}))
+
+    request_upgrade(reason="unknown_section", sections=["future"])
+    assert "TARGET_DOES_NOT_FIX future" in run(ok=False)
+    assert "make desktop" not in calls.read_text() and "kickstart" not in calls.read_text()
+    assert run("--check").strip() == "UPGRADE_SKIPPED_FAILED_TARGET"
+    assert run().strip() == "UPGRADE_SKIPPED_FAILED_TARGET"
+    assert "go get" not in calls.read_text()
+    request_upgrade(target="v8.1.39")
+    assert run("--check").strip() == "UPGRADE_AVAILABLE v8.1.23 v8.1.39"
+    print("PASS unsupported target stops before build, retries only on newer release")
+
+    for held, signal, unknown in [
+        ({"other/new": {"section": "other", "id": "new"}}, None, []),
+        ({}, upgrade, []),
+        ({}, None, ["claude"]),
+    ]:
+        attempts.unlink()
+        request_upgrade(reason="unknown_section" if unknown else "smoke_failed")
+        before = state.read_bytes()
+        server.held, server.upgrade, server.unknown = held, signal, unknown
         run(ok=False)
         assert "git push" not in calls.read_text()
-        assert {p.name: p.read_bytes() for p in catalog.iterdir()} == original
+        assert state.read_bytes() == before
+        assert run("--check").strip() == "UPGRADE_SKIPPED_FAILED_TARGET"
+    print("PASS requested ID, persistent signal or unknown section blocks upgrade and repeat")
+
+    attempts.unlink()
+    request_upgrade()
+    server.held = {"claude/id": {"section": "claude", "id": "id"}}
+    server.upgrade, server.unknown = None, []
+    server.models = ["gpt-image-1", "gpt-tts", "gemini-embedding", "gemini-chat", "work/codex-mini"]
+    run(ok=False, CLEAR_SIGNAL="1", PUSH_FAIL="1")
+    assert "git push" in calls.read_text()
+    assert server.selected == ("/v1/responses", "work/codex-mini")
+    print("PASS null backup signal and Codex responses request")
+
     (stale / "original.app").mkdir(parents=True)
-    server.models = ["fallback"]
-    server.held, server.upgrade = {"other/id": {"section": "other", "id": "id"}}, None
+    request_upgrade(reason="unknown_section")
+    server.models = ["gpt-image-1", "gpt-tts", "gemini-embedding", "gemini-chat"]
     run()
-    assert server.selected == "fallback" and "git push" in calls.read_text()
+    assert server.selected == ("/v1/chat/completions", "gemini-chat") and "git push" in calls.read_text()
     assert (app / "marker").read_text() == "new"
     assert not list(app.parent.glob(".relay-upgrade.*"))
     assert run("--check").strip() == "NO_UPGRADE_NEEDED"
-    print("PASS signal and hold checks, unrelated hold allowed, first model fallback")
+    print("PASS unrelated hold in requested section allowed, Gemini chat fallback, backup cleanup")
 
 
 if __name__ == "__main__":
