@@ -92,12 +92,40 @@ func TestCatalogLiveCore(t *testing.T) {
 	f.mu.Lock()
 	good := f.files[generalFile]
 	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"},{"id":"bad"}]`})
-	f.mu.Unlock()
 	corrupt.Store(true)
-	code, data, err := api.request(t.Context(), "POST", "/relay/catalog-sync", adminKey, nil)
-	var run runRecord
-	if err != nil || code != 200 || json.Unmarshal(data, &run) != nil || run.Outcome != partial {
-		t.Fatalf("trigger %d %s %v", code, data, err)
+	var first time.Time
+	func() {
+		defer f.mu.Unlock() // Stall the upstream until both requests return.
+		client := *api.http
+		client.Timeout = 2 * time.Second
+		api.http = &client
+		for _, running := range []bool{false, true} {
+			code, data, err := api.request(t.Context(), "POST", "/relay/catalog-sync", adminKey, nil)
+			var result struct {
+				StartedAt      time.Time `json:"started_at"`
+				AlreadyRunning bool      `json:"already_running"`
+			}
+			if err != nil || code != http.StatusAccepted || json.Unmarshal(data, &result) != nil || result.StartedAt.IsZero() || result.AlreadyRunning != running {
+				t.Fatalf("trigger %d %s %v", code, data, err)
+			}
+			if running && first != result.StartedAt {
+				t.Fatal("duplicate catalog run")
+			}
+			first = result.StartedAt
+		}
+	}()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		raw, err := readPrivate(filepath.Join(f.dir, "state.json"))
+		var updated syncState
+		if err == nil && json.Unmarshal(raw, &updated) == nil && updated.LastRun.StartedAt.Equal(first) {
+			if updated.LastRun.Outcome != partial {
+				t.Fatal(updated.LastRun)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("manual sync timed out")
+		}
 	}
 	raw, err := readPrivate(filepath.Join(f.dir, generalFile))
 	if err != nil || string(raw) != good || refreshes.Load() != 3 {
