@@ -260,6 +260,19 @@ impl Demo {
             sequence: 0,
             disabled_models: Default::default(),
         };
+        demo.snapshot.model_catalog = Some(
+            serde_json::from_value(json!({
+                "version": 2,
+                "last_run": {
+                    "finished_at": started.to_rfc3339(),
+                    "outcome": "partially_applied",
+                    "added": [{"id":"claude-demo-sonnet"}, {"id":"gemini-demo-flash"}]
+                },
+                "held": {"codex-demo-pro": {"reason":"served_missing"}},
+                "core_upgrade": {"current":"v8.1.23","target":"v8.1.38"}
+            }))
+            .unwrap(),
+        );
         demo.snapshot.sdk_version = "v8.1.23 (demo fixture)".into();
         demo.reload();
         let notes = demo.rebalance();
@@ -539,6 +552,14 @@ impl Demo {
             }
             Command::OpenUsage { .. } => {
                 self.report("Demo: Usage page not opened. No browser started.", false)
+            }
+            Command::CheckCatalog => {
+                if let Some(catalog) = &mut self.snapshot.model_catalog {
+                    catalog.last_run.finished_at = Utc::now().to_rfc3339();
+                    catalog.last_run.outcome = "unchanged".into();
+                    catalog.last_run.added = None;
+                }
+                self.report("Demo catalog checked locally.", false)
             }
             Command::CheckVersion => {
                 self.snapshot.update_result =

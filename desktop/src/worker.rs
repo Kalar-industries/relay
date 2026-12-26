@@ -62,6 +62,7 @@ pub enum Command {
         identity: String,
     },
     CheckVersion,
+    CheckCatalog,
     Theme(Theme),
     ClearLocal {
         index: String,
@@ -105,6 +106,7 @@ pub enum Command {
 pub struct Snapshot {
     pub known_models: HashMap<String, Vec<String>>,
     pub sdk_version: String,
+    pub model_catalog: Option<files::ModelCatalog>,
     pub update_result: Option<String>,
     pub activity: Activity,
     pub activity_error: Option<String>,
@@ -344,6 +346,7 @@ impl Worker {
     }
 
     fn emit(&mut self) {
+        self.snapshot.model_catalog = self.paths.as_ref().ok().and_then(files::model_catalog);
         if self.out.send(self.snapshot.clone()).is_err() {
             self.connected = false;
         }
@@ -430,6 +433,20 @@ impl Worker {
         match command {
             Command::OpenUsage { index, identity } => self.open_usage(index, identity).await,
             Command::CheckVersion => self.check_version().await,
+            Command::CheckCatalog => {
+                let Ok(api) = self.api() else {
+                    return self.report("Proxy unavailable", true);
+                };
+                self.busy("Checking the model catalog…");
+                self.interrupted.borrow_and_update();
+                tokio::select! {
+                    _ = self.interrupted.changed() => self.report("", false),
+                    result = api.check_catalog() => match result {
+                        Ok(_) => self.report("", false),
+                        Err(e) => self.report(format!("Catalog check failed. {e}"), true),
+                    }
+                }
+            }
             Command::ClearLocal { index, identity } => self.clear_local(index, identity).await,
             Command::Theme(theme) => match self
                 .paths()

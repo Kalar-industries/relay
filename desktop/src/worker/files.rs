@@ -269,6 +269,48 @@ pub fn replace_config(_lock: &WriteLock, paths: &Paths, raw: &[u8]) -> Result<()
         .map_err(|e| format!("{}: {e}", paths.data.display()))
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ModelCatalog {
+    version: u8,
+    pub last_run: CatalogRun,
+    pub held: std::collections::BTreeMap<String, HeldModel>,
+    pub core_upgrade: Option<CoreUpgrade>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct CatalogRun {
+    pub finished_at: String,
+    pub outcome: String,
+    pub added: Option<Vec<AddedModel>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct AddedModel {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct HeldModel {
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct CoreUpgrade {
+    pub current: String,
+    pub target: String,
+}
+
+pub fn model_catalog(paths: &Paths) -> Option<ModelCatalog> {
+    let dir = paths.data.join("catalog-sync");
+    let meta = fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() || meta.uid() != uid() || meta.mode() & 0o777 != 0o700 {
+        return None;
+    }
+    let raw = read_private(&dir.join("state.json")).ok()??;
+    let state: ModelCatalog = serde_json::from_slice(&raw).ok()?;
+    (state.version == 2).then_some(state)
+}
+
 pub fn settings(paths: &Paths) -> Result<Settings, String> {
     match read_private(&paths.settings())? {
         Some(raw) => serde_json::from_slice(&raw).map_err(|_| "Invalid Relay preferences".into()),
@@ -324,6 +366,28 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o777
+    }
+
+    #[test]
+    fn catalog_reads_only_private_v2_state() {
+        let paths = temp_paths("catalog");
+        let dir = paths.data.join("catalog-sync");
+        assert!(model_catalog(&paths).is_none());
+        assert!(!dir.exists());
+        fs::create_dir_all(&paths.data).unwrap();
+        private_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        write_private(&path, br#"{"confirmed_digests":{}}"#, false).unwrap();
+        assert!(model_catalog(&paths).is_none());
+        let raw = br#"{"version":2,"last_run":{"finished_at":"2026-12-26T01:00:00Z","outcome":"unchanged","added":null},"held":{"test":{"reason":"served_missing"}},"core_upgrade":{"current":"v8.1.23","target":""}}"#;
+        write_private(&path, raw, true).unwrap();
+        let state = model_catalog(&paths).unwrap();
+        assert_eq!(state.held["test"].reason, "served_missing");
+        assert_eq!(state.core_upgrade.unwrap().target, "");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(model_catalog(&paths).is_none());
+        assert_eq!(mode(&path), 0o644);
+        fs::remove_dir_all(paths.data.parent().unwrap()).unwrap();
     }
 
     #[test]

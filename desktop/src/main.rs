@@ -309,6 +309,91 @@ impl Relay {
             )
     }
 
+    fn catalog_card(&self, cx: &Context<Self>) -> Div {
+        let heading = row()
+            .flex_wrap()
+            .px(px(18.))
+            .py(px(14.))
+            .child(bold("Model catalog", 16., INK))
+            .child(div().flex_1())
+            .child(button(
+                "catalog-check",
+                "Check now",
+                "",
+                self.state.running && !self.state.busy,
+                |v, _, cx| v.send(Command::CheckCatalog, cx),
+                cx,
+            ));
+        let Some(catalog) = &self.state.model_catalog else {
+            return panel().child(heading).child(section().child(label(
+                "No catalog check recorded yet.",
+                13.,
+                MUTED,
+            )));
+        };
+        let run = &catalog.last_run;
+        let outcome = match run.outcome.as_str() {
+            "applied" => chip("Applied", Tone::Good),
+            "unchanged" => chip("Up to date", Tone::Good),
+            "partially_applied" => chip("Partly applied", Tone::Warn),
+            "fetch_failed" => chip("Check failed", Tone::Bad),
+            "rolled_back" => chip("Rolled back", Tone::Bad),
+            _ => chip("Rejected", Tone::Bad),
+        };
+        let mut body = section().child(row().flex_wrap().child(outcome).when_some(
+            run.finished_at.parse().ok(),
+            |r, at| {
+                r.child(label(
+                    format!("Checked {}", worker::short_time(at)),
+                    13.,
+                    MUTED,
+                ))
+            },
+        ));
+        if let Some(core) = &catalog.core_upgrade {
+            let target = if core.target.is_empty() {
+                "Waiting for release"
+            } else {
+                &core.target
+            };
+            body = body.child(notice(
+                format!("Core upgrade needed    {} → {target}", core.current),
+                Tone::Warn,
+            ));
+        }
+        if let Some(added) = &run.added {
+            let ids = added
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            if !ids.is_empty() {
+                body = body.child(
+                    row().child(bold("Added", 13., GREEN)).child(
+                        label(ids.into_iter().collect::<Vec<_>>().join(", "), 13., INK)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+                );
+            }
+        }
+        for (id, held) in &catalog.held {
+            let reason = match held.reason.as_str() {
+                "served_missing" => "Missing from proxy",
+                "smoke_failed" => "Test request failed",
+                "core_rejected" => "Core rejected catalog",
+                _ => "Unknown section",
+            };
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .child(bold("Held", 13., AMBER))
+                    .child(label(id.clone(), 13., INK))
+                    .child(label(reason, 13., MUTED)),
+            );
+        }
+        panel().child(heading).child(body)
+    }
+
     fn settings_view(&self, cx: &Context<Self>) -> Div {
         use worker::Theme;
         let port = if self.state.port == 0 {
@@ -419,6 +504,7 @@ impl Relay {
             .gap(px(16.))
             .flex_shrink_0()
             .child(connection)
+            .child(self.catalog_card(cx))
             .child(panel().child(appearance))
             .child(updates)
             .when(!self.state.demo, |d| {
