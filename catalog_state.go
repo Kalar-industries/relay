@@ -81,11 +81,13 @@ type fileState struct {
 	Source          string    `json:"source"`
 	FetchedAt       time.Time `json:"fetched_at"`
 }
+
 type coreState struct {
 	Linked          string    `json:"linked"`
 	Latest          string    `json:"latest"`
 	LatestCheckedAt time.Time `json:"latest_checked_at"`
 }
+
 type syncState struct {
 	Version         int                  `json:"version"`
 	Core            coreState            `json:"core"`
@@ -132,7 +134,14 @@ func newerRelease(latest, linked string) bool {
 }
 
 func (s *syncState) signal(accounts map[string]bool, rejectedFiles []string) {
-	u := &coreUpgrade{Current: s.Core.Linked, Since: s.LastRun.StartedAt}
+	if accounts == nil {
+		if u := s.CoreUpgrade; u != nil {
+			u.Current = s.Core.Linked
+			u.Target = s.target()
+		}
+		return
+	}
+	u := &coreUpgrade{Current: s.Core.Linked, Target: s.target(), Since: s.LastRun.StartedAt}
 	if s.CoreUpgrade != nil {
 		u.Since = s.CoreUpgrade.Since
 	}
@@ -145,6 +154,9 @@ func (s *syncState) signal(accounts map[string]bool, rejectedFiles []string) {
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.Held)) {
 		h := s.Held[id]
+		if h.Reason != coreRejected && !accounts[providerFor(h.Section)] {
+			continue
+		}
 		if h.Reason == smokeFailed && h.Detail != unsupportedModel {
 			continue
 		}
@@ -162,8 +174,12 @@ func (s *syncState) signal(accounts map[string]bool, rejectedFiles []string) {
 		return
 	}
 	u.Sections = slices.Sorted(maps.Keys(sections))
-	if newerRelease(s.Core.Latest, u.Current) {
-		u.Target = s.Core.Latest
-	}
 	s.CoreUpgrade = u
+}
+
+func (s *syncState) target() string {
+	if newerRelease(s.Core.Latest, s.Core.Linked) {
+		return s.Core.Latest
+	}
+	return ""
 }

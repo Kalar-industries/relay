@@ -31,6 +31,9 @@ func (s *catalogSync) run(ctx context.Context) (runRecord, error) {
 }
 
 func (s *catalogSync) check(ctx context.Context) (runRecord, error) {
+	if err := privateCatalogDir(s.dir); err != nil {
+		return runRecord{}, err
+	}
 	restored, err := recoverCatalogs(s.dir)
 	if err != nil {
 		return runRecord{}, err
@@ -59,9 +62,7 @@ func (s *catalogSync) check(ctx context.Context) (runRecord, error) {
 		record.Message = err.Error()
 	}
 	record.FinishedAt = time.Now().UTC()
-	if job.accounts != nil {
-		state.signal(job.accounts, job.rejectedFiles)
-	}
+	state.signal(job.accounts, job.rejectedFiles)
 	if outcome == applied || outcome == partial || outcome == unchanged {
 		record.Added = job.staged.difference(active)
 		record.Removed = active.difference(job.staged)
@@ -129,8 +130,13 @@ func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
 		entry := j.upstreamFiles.entry(modelRef{h.Section, id})
 		if entry == nil {
 			delete(j.state.Held, id)
+			delete(held, id)
+			continue
 		}
-		if entry == nil || h.CoreAtHold != j.linked || h.EntrySHA256 != digest(entry) {
+		if h.Reason != coreRejected && !accounts[providerFor(h.Section)] {
+			continue
+		}
+		if h.CoreAtHold != j.linked || h.EntrySHA256 != digest(entry) {
 			delete(held, id)
 		}
 	}
@@ -249,7 +255,13 @@ func (j *catalogRun) verify(ctx context.Context, added []modelRef, changed bool)
 	failures := map[string]heldModel{}
 	var pending []modelRef
 	for _, ref := range candidates {
-		if !j.accounts[providerFor(ref.Section)] || j.staged.entry(ref) == nil {
+		if j.staged.entry(ref) == nil {
+			continue
+		}
+		if !j.accounts[providerFor(ref.Section)] {
+			if h, ok := j.state.Held[ref.ID]; ok && h.Section == ref.Section && h.Reason == coreRejected {
+				delete(j.state.Held, ref.ID)
+			}
 			continue
 		}
 		if !served[ref.ID] {

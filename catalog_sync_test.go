@@ -189,6 +189,11 @@ func TestSyncMissingModelRetriesChangedEntry(t *testing.T) {
 	if state.Held["bad"].Reason != servedMissing || state.CoreUpgrade == nil || state.CoreUpgrade.Target != "v8.1.38" || len(state.LastRun.Added) != 1 {
 		t.Fatal(state)
 	}
+	f.accounts = "[]"
+	if state = f.checkRun(t, unchanged); state.CoreUpgrade != nil {
+		t.Fatal("no account should request a model upgrade", state)
+	}
+	f.accounts = `[{"provider":"claude"}]`
 	f.served = `[{"id":"old"},{"id":"new"},{"id":"bad"}]`
 	f.checkRun(t, unchanged)
 	f.files[generalFile] = strings.Replace(f.files[generalFile], `"bad"`, `"bad","display_name":"Updated"`, 1)
@@ -263,5 +268,34 @@ func TestSyncRetriesAfterUpgrade(t *testing.T) {
 				t.Fatal(state)
 			}
 		})
+	}
+}
+
+func TestSyncCoreRejectsInactiveProvider(t *testing.T) {
+	f := newSyncFixture(t)
+	f.accounts = "[]"
+	f.rejectFirst = true
+	f.files[generalFile] = testModels(map[string]string{"claude": baseClaude, "copilot": `[{"id":"new"}]`})
+	state := f.checkRun(t, partial)
+	if state.CoreUpgrade == nil || state.Held["new"].Reason != coreRejected {
+		t.Fatal(state)
+	}
+	f.linked = "v8.1.38"
+	state = f.checkRun(t, applied)
+	if state.CoreUpgrade != nil || len(state.Held) != 0 || len(f.smokes) != 0 {
+		t.Fatal(state)
+	}
+}
+
+func TestSyncDeferredFailureWithdrawsModel(t *testing.T) {
+	f := newSyncFixture(t)
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"}]`})
+	f.smokeCode = 503
+	f.checkRun(t, applied)
+	f.smokeCode = 400
+	f.smokeBody = `{"error":"unsupported model"}`
+	state := f.checkRun(t, partial)
+	if len(state.Pending) != 0 || state.Held["new"].Reason != smokeFailed || len(f.refreshes) != 2 || strings.Contains(f.refreshes[1], "new") {
+		t.Fatal(state, f.refreshes)
 	}
 }

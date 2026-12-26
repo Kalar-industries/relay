@@ -334,7 +334,7 @@ func localCatalogs(root string) (config.ModelCatalogs, error) {
 		return models, errors.New("catalog-sync must be a private directory")
 	}
 	missing := 0
-	for name, field := range map[string]*string{"models.json": &models.Catalog, "codex_client_models.json": &models.CodexCatalog, "devin_models.json": &models.DevinCatalog} {
+	for name, field := range map[string]*string{generalFile: &models.Catalog, codexFile: &models.CodexCatalog, devinFile: &models.DevinCatalog} {
 		path := filepath.Join(dir, name)
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {

@@ -207,7 +207,7 @@ with tempfile.TemporaryDirectory(prefix="private-proxy-check-") as temporary:
             "model": "fixture-model",
             "messages": [{"role": "user", "content": "fixture"}],
         }
-        status, body = request("/v1/chat/completions", client_key, payload)
+        status, body = request("/v1/chat/completions", client_key, {**payload, "max_tokens": 1})
         assert status == 200 and b"local fixture" in body, (status, body)
         assert calls[:2] == ["fixture-high", "fixture-low"], calls
         status, body = request(
@@ -216,8 +216,8 @@ with tempfile.TemporaryDirectory(prefix="private-proxy-check-") as temporary:
         assert status == 200 and b"[DONE]" in body, (status, body)
         assert calls[-1] == "fixture-low", calls
         for path, data in [
-            ("/v1/messages", {**payload, "max_tokens": 16}),
-            ("/v1/responses", {"model": "fixture-model", "input": "fixture"}),
+            ("/v1/messages", {**payload, "max_tokens": 1}),
+            ("/v1/responses", {"model": "fixture-model", "input": "fixture", "max_output_tokens": 16}),
         ]:
             status, body = request(path, client_key, data)
             assert status == 200 and b"local fixture" in body, (
