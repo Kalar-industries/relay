@@ -52,4 +52,4 @@ desktop: build
 .PHONY: desktop-smoke
 
 desktop-smoke: build
-	cd desktop && RELAY_LAUNCHER="$(CURDIR)/cpa-launcher" cargo test --locked -- --ignored
+	cd desktop && RELAY_CATALOG_SYNC=off RELAY_LAUNCHER="$(CURDIR)/cpa-launcher" cargo test --locked -- --ignored

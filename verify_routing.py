@@ -157,6 +157,7 @@ with tempfile.TemporaryDirectory(prefix="private-proxy-check-") as temporary:
         stdout=log,
         stderr=log,
         env={
+            "RELAY_CATALOG_SYNC": "off",
             "PATH": os.environ["PATH"],
             "HOME": str(root),
             "TMPDIR": str(root),

@@ -20,6 +20,7 @@ func TestCatalogLiveCore(t *testing.T) {
 	t.Setenv("HOME", root)
 	t.Setenv("TMPDIR", root)
 	t.Setenv("MANAGEMENT_PASSWORD", "")
+	t.Setenv("RELAY_CATALOG_SYNC", "")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

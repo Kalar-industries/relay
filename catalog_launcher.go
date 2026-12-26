@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,6 +26,9 @@ func prepareCatalogSync(snap *snapshot) (*catalogSync, error) {
 		return nil, err
 	}
 	snap.cfg.Models = models
+	if os.Getenv("RELAY_CATALOG_SYNC") == "off" {
+		return nil, nil
+	}
 	// ParseConfigBytes replaces the management secret with its bcrypt hash.
 	raw, err := readPrivate(snap.path)
 	if err != nil {
@@ -44,7 +48,7 @@ func prepareCatalogSync(snap *snapshot) (*catalogSync, error) {
 	if key == "" {
 		key = cfg.Legacy.Key
 	}
-	if len(snap.clientKeys) == 0 || !snap.management.verify(key) {
+	if len(snap.clientKeys) == 0 || bcrypt.CompareHashAndPassword(snap.management.hash, []byte(key)) != nil {
 		return nil, nil
 	}
 	upstream := safeClient(false)

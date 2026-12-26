@@ -62,6 +62,7 @@ def fixture(keys, desktop=False):
         config.write_text(json.dumps(settings))
         config.chmod(0o600)
         env = {
+            "RELAY_CATALOG_SYNC": "off",
             "PATH": os.environ["PATH"],
             "HOME": tmp,
             "TMPDIR": tmp,

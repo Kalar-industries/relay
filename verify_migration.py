@@ -201,6 +201,7 @@ threading.Thread(target=upstream.serve_forever, daemon=True).start()
 with tempfile.TemporaryDirectory(prefix="relay-migration-check-") as temporary:
     root = Path(temporary).resolve()
     environment = {
+        "RELAY_CATALOG_SYNC": "off",
         "PATH": os.environ["PATH"],
         "HOME": str(root),
         "TMPDIR": str(root),

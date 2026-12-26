@@ -70,13 +70,15 @@ with tempfile.TemporaryDirectory(prefix="relay-models-") as temp:
         process = subprocess.Popen(
             [str(binary), "-config", str(config), "-local-model"],
             cwd=root, stdout=subprocess.DEVNULL,
-            env={"PATH": os.environ["PATH"], "HOME": temp, "TMPDIR": temp},
+            env={"PATH": os.environ["PATH"], "HOME": temp, "TMPDIR": temp,
+                 "RELAY_CATALOG_SYNC": "off"},
         )
         try:
             for _ in range(100):
                 assert process.poll() is None
                 try:
-                    if len(accounts()) == 3:
+                    registered = accounts()
+                    if len(registered) == 3 and registered["b.json"]["models"]:
                         break
                 except urllib.error.URLError:
                     pass
