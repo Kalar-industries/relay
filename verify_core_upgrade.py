@@ -32,10 +32,12 @@ case "${0##*/} $1" in
         fi ;;
     'launchctl print')
         [[ -z ${UNLOADED:-} ]] || exit 1
+        [[ -z ${BOOTSTRAP_FAIL:-} || ! -f "$HOME/stopped" ]] || exit 1
         echo "    pid = 100"
         echo "    path = $HOME/Library/LaunchAgents/com.kalar-industries.relay.plist" ;;
     'launchctl bootout') touch "$HOME/stopped" ;;
     'launchctl bootstrap')
+        [[ -z ${BOOTSTRAP_FAIL:-} ]] || exit 5
         [[ -f "$HOME/stopped" && $3 == "$HOME/Library/LaunchAgents/com.kalar-industries.relay.plist" ]]
         [[ $(cat "$HOME/Applications/Relay.app/marker") == old ]]
         [[ $(cat "$HOME/Library/Application Support/Relay/catalog-sync/models.json") == old ]]
@@ -198,6 +200,18 @@ def verify(home, server):
     assert {p.name: p.read_bytes() for p in catalog.iterdir()} == original
     print("PASS configured port and key, Haiku selection, full rollback on push failure")
 
+    calls.write_text("")
+    run(ok=False, PUSH_FAIL="1", BOOTSTRAP_FAIL="1")
+    log = calls.read_text()
+    assert log.count("launchctl bootstrap") == 5 and "git reset --hard" in log, log
+    kept = list(app.parent.glob(".relay-upgrade.*"))
+    assert len(kept) == 1 and (kept[0] / "failed.app").is_dir(), kept
+    assert (app / "marker").read_text() == "old"
+    for leftover in kept:
+        shutil.rmtree(leftover)
+    (home / "stopped").unlink()
+    print("PASS failed reload still resets the checkout and keeps the backup")
+
     attempts = data / "core-upgrade-attempts.json"
     state = catalog / "state.json"
 
@@ -226,8 +240,10 @@ def verify(home, server):
         run(ok=False)
         assert "git push" not in calls.read_text()
         assert state.read_bytes() == before
+        assert run("--check").strip().startswith("UPGRADE_AVAILABLE")
+        run(ok=False)
         assert run("--check").strip() == "UPGRADE_SKIPPED_FAILED_TARGET"
-    print("PASS requested ID, persistent signal or unknown section blocks upgrade and repeat")
+    print("PASS requested ID, persistent signal or unknown section blocks upgrade after a second failure")
 
     attempts.unlink()
     request_upgrade()

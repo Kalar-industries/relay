@@ -24,30 +24,42 @@ clean_backups() {
     done
 }
 
+warn() {
+    echo "core-upgrade: $*" >&2
+    return 1
+}
+
+# Returns non-zero instead of exiting, so a caller inside the rollback trap
+# still resets the checkout. The relay watchdog reloads an unloaded agent.
 restore() {
-    local backup=$1 original="$1/original.app" info plist=""
+    local backup=$1 original="$1/original.app" info plist="" try
     if info=$(launchctl print "$service" 2>/dev/null); then
         plist=$(sed -n 's/^[[:space:]]*path = //p' <<<"$info" | head -1)
-        [[ -n $plist ]] || fail "cannot locate Relay launch agent"
-        launchctl bootout "$service" || fail "cannot stop Relay for restore"
+        [[ -n $plist ]] || { warn "cannot locate Relay launch agent"; return 1; }
+        launchctl bootout "$service" || { warn "cannot stop Relay for restore"; return 1; }
     elif [[ -d $app ]]; then
-        fail "cannot confirm Relay service state for restore"
+        warn "cannot confirm Relay service state for restore"
+        return 1
     fi
     [[ -d $original ]] || original="$backup/backup.app"
     if [[ -d $app ]]; then
-        mv "$app" "$backup/failed.app" || fail "restore Relay from $original"
+        mv "$app" "$backup/failed.app" || { warn "restore Relay from $original"; return 1; }
     fi
     if [[ -d $backup/catalog-sync ]]; then
         if [[ -d $catalog ]]; then
-            mv "$catalog" "$backup/failed-catalog" || fail "restore catalogs from $backup/catalog-sync"
+            mv "$catalog" "$backup/failed-catalog" || { warn "restore catalogs from $backup/catalog-sync"; return 1; }
         fi
-        mv "$backup/catalog-sync" "$catalog" || fail "restore catalogs from $backup/catalog-sync"
+        mv "$backup/catalog-sync" "$catalog" || { warn "restore catalogs from $backup/catalog-sync"; return 1; }
     fi
-    mv "$original" "$app" || fail "restore Relay from $original"
-    if [[ -n $plist ]]; then
-        launchctl bootstrap "gui/$UID" "$plist" || fail "cannot load restored Relay"
-        launchctl kickstart "$service" || fail "cannot restart restored Relay"
-    fi
+    mv "$original" "$app" || { warn "restore Relay from $original"; return 1; }
+    [[ -n $plist ]] || return 0
+    for try in 1 2 3 4 5; do
+        launchctl bootstrap "gui/$UID" "$plist" 2>/dev/null && break
+        launchctl print "$service" >/dev/null 2>&1 && break
+        sleep 2
+    done
+    launchctl print "$service" >/dev/null 2>&1 || { warn "cannot load restored Relay after $try tries"; return 1; }
+    launchctl kickstart "$service" || warn "cannot restart restored Relay"
 }
 
 if [[ $1 == --apply || ! -d $app ]]; then
@@ -66,7 +78,7 @@ except BlockingIOError:
             if [[ -z $latest || $backup -nt $latest ]]; then latest=$backup; fi
         done
         if [[ -n $latest ]]; then
-            restore "$latest"
+            restore "$latest" || fail "could not recover Relay.app from $latest"
             clean_backups
             echo "Recovered Relay.app from $latest" >&2
         fi
@@ -90,8 +102,14 @@ else:
         return tuple(map(int, tag[1:].split(".")))
     if version(target) <= version(current):
         sys.exit("Target must be newer than the linked core")
-    attempts = pathlib.Path(sys.argv[2])
-    if attempts.exists() and version(target) <= version(json.loads(attempts.read_bytes())["failed_target"]):
+    try:
+        seen = json.loads(pathlib.Path(sys.argv[2]).read_bytes())
+        failed, failures = version(seen["failed_target"]), int(seen.get("failures", 2))
+    except (OSError, ValueError, KeyError, TypeError, SystemExit):
+        failed, failures = None, 0
+    # A live-verification failure may be transient (429, slow catalog check),
+    # so a target is skipped after its second failure or an older target at once.
+    if failed and (version(target) < failed or (version(target) == failed and failures >= 2)):
         print("UPGRADE_SKIPPED_FAILED_TARGET")
     elif sys.argv[3] == "--apply":
         sections = upgrade.get("sections") if upgrade.get("reason") == "unknown_section" else []
@@ -130,17 +148,30 @@ rollback() {
     if (( result != 0 )); then
         echo "core-upgrade: $phase failed" >&2
         if [[ $phase == "live verification" || $phase == "unsupported target" ]]; then
-            printf '{"failed_target":"%s"}\n' "$target" >"$attempts.tmp" && mv "$attempts.tmp" "$attempts" ||
-                echo "Could not record failed target" >&2
+            python3 -I - "$attempts" "$target" "$phase" <<'PY2' || echo "Could not record failed target" >&2
+import json, os, pathlib, sys
+path, target = pathlib.Path(sys.argv[1]), sys.argv[2]
+try:
+    seen = json.loads(path.read_bytes())
+except (OSError, ValueError):
+    seen = {}
+count = seen.get("failures", 1) + 1 if seen.get("failed_target") == target else 1
+if sys.argv[3] == "unsupported target":
+    count = max(count, 2)
+tmp = path.with_suffix(".tmp")
+tmp.write_text(json.dumps({"failed_target": target, "failures": count}) + "\n")
+os.replace(tmp, path)
+PY2
         fi
-        if [[ -d $work/original.app ]]; then
-            restore "$work"
+        if [[ -d $work/original.app ]] && ! restore "$work"; then
+            echo "core-upgrade: RESTORE FAILED; backup kept at $work" >&2
+            keep_work=1
         fi
         git reset --hard "$before" || echo "Could not restore $before" >&2
     fi
     if (( result == 0 )); then
         clean_backups
-    else
+    elif [[ -z ${keep_work:-} ]]; then
         rm -rf "$work"
     fi
     exit "$result"
