@@ -15,8 +15,23 @@ state="$catalog/state.json"
 app="$HOME/Applications/Relay.app"
 service="gui/$UID/com.kalar-industries.relay"
 
+clean_backups() {
+    local backup
+    for backup in "$HOME"/Applications/.relay-upgrade.*; do
+        [[ -d $backup && ! -L $backup ]] || continue
+        rm -rf "$backup"
+    done
+}
+
 restore() {
-    local backup=$1 original="$1/original.app"
+    local backup=$1 original="$1/original.app" info plist=""
+    if info=$(launchctl print "$service" 2>/dev/null); then
+        plist=$(sed -n 's/^[[:space:]]*path = //p' <<<"$info" | head -1)
+        [[ -n $plist ]] || fail "cannot locate Relay launch agent"
+        launchctl bootout "$service" || fail "cannot stop Relay for restore"
+    elif [[ -d $app ]]; then
+        fail "cannot confirm Relay service state for restore"
+    fi
     [[ -d $original ]] || original="$backup/backup.app"
     if [[ -d $app ]]; then
         mv "$app" "$backup/failed.app" || fail "restore Relay from $original"
@@ -28,6 +43,10 @@ restore() {
         mv "$backup/catalog-sync" "$catalog" || fail "restore catalogs from $backup/catalog-sync"
     fi
     mv "$original" "$app" || fail "restore Relay from $original"
+    if [[ -n $plist ]]; then
+        launchctl bootstrap "gui/$UID" "$plist" || fail "cannot load restored Relay"
+        launchctl kickstart "$service" || fail "cannot restart restored Relay"
+    fi
 }
 
 if [[ $1 == --apply || ! -d $app ]]; then
@@ -47,6 +66,7 @@ except BlockingIOError:
         done
         if [[ -n $latest ]]; then
             restore "$latest"
+            clean_backups
             echo "Recovered Relay.app from $latest" >&2
         fi
     fi
@@ -103,11 +123,14 @@ rollback() {
         echo "core-upgrade: $phase failed" >&2
         if [[ -d $work/original.app ]]; then
             restore "$work"
-            launchctl kickstart -k "$service" || echo "Could not restart restored Relay" >&2
         fi
         git reset --hard "$before" || echo "Could not restore $before" >&2
     fi
-    rm -rf "$work"
+    if (( result == 0 )); then
+        clean_backups
+    else
+        rm -rf "$work"
+    fi
     exit "$result"
 }
 trap rollback EXIT
@@ -139,7 +162,37 @@ codesign --verify --deep --strict "$work/new.app"
 phase="connection drain"
 deadline=$((SECONDS + 600))
 while :; do
-    if lsof -nP -a -iTCP:"$port" -iTCP:18318-18320 -sTCP:ESTABLISHED -Fp >"$work/connections" 2>"$work/errors"; then
+    if lsof -nP -a -iTCP:"$port" -iTCP:18318-18320 -sTCP:ESTABLISHED -Fpn >"$work/connections" 2>"$work/errors"; then
+        [[ ! -s $work/errors ]] || fail "cannot inspect connections"
+        external=$(python3 -I - "$service" "$work/connections" <<'PY'
+import pathlib, re, subprocess, sys
+
+info = subprocess.check_output(["launchctl", "print", sys.argv[1]], text=True)
+root = re.search(r"^\s*pid = (\d+)$", info, re.M)
+if not root:
+    sys.exit("Relay service has no PID")
+relay = {root[1]}
+for row in subprocess.check_output(["ps", "-axo", "pid=,ppid=,comm="], text=True).splitlines():
+    pid, parent, command = row.split(None, 2)
+    if parent == root[1] and pathlib.Path(command).name == "cpa-launcher":
+        relay.add(pid)
+
+# lsof prints each local endpoint separately. A missing peer still counts as traffic.
+internal = set()
+for line in pathlib.Path(sys.argv[2]).read_text().splitlines():
+    if line.startswith("p"):
+        owner = line[1:]
+    elif line.startswith("n"):
+        local, remote = line[1:].split("->")
+        if owner not in relay:
+            print("yes")
+            break
+        internal.add((local, remote))
+else:
+    print("yes" if any((b, a) not in internal for a, b in internal) else "no")
+PY
+)
+        [[ $external == yes ]] || break
         (( SECONDS < deadline )) || fail "connections still active after 10 minutes"
         sleep 5
     else
