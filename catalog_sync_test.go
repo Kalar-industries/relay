@@ -299,3 +299,69 @@ func TestSyncDeferredFailureWithdrawsModel(t *testing.T) {
 		t.Fatal(state, f.refreshes)
 	}
 }
+
+func TestSharedFailureHoldsAllSections(t *testing.T) {
+	f := newSyncFixture(t)
+	f.accounts = `[{"provider":"claude"},{"provider":"antigravity"}]`
+	f.files[generalFile] = testModels(map[string]string{
+		"claude": `[{"id":"old"},{"id":"new"}]`, "antigravity": `[{"id":"new"}]`,
+	})
+	f.smokeCode = 400
+	state := f.checkRun(t, partial)
+	raw, err := readPrivate(filepath.Join(f.dir, generalFile))
+	if err != nil || strings.Contains(string(raw), "new") || len(state.Held) != 2 || len(f.smokes) != 1 || state.CoreUpgrade != nil {
+		t.Fatalf("live=%s held=%v smokes=%v upgrade=%v", raw, state.Held, f.smokes, state.CoreUpgrade)
+	}
+	f.checkRun(t, unchanged)
+	if len(f.smokes) != 1 {
+		t.Fatal("retried held ID")
+	}
+}
+
+func TestServedNamespaces(t *testing.T) {
+	f := newSyncFixture(t)
+	f.accounts = `[{"provider":"copilot"},{"provider":"devin"}]`
+	f.files[generalFile] = testModels(map[string]string{"claude": baseClaude, "copilot": `[{"id":"new"}]`})
+	f.files[devinFile] = `{"devin":[{"id":"worker"},{"id":"new"}]}`
+	f.served = `[{"id":"old"},{"id":"copilot/new"},{"id":"devin/new"}]`
+	state := f.checkRun(t, applied)
+	if state.CoreUpgrade != nil || len(state.Held) != 0 || !slices.Equal(f.smokes, []string{"/v1/chat/completions copilot/new", "/v1/chat/completions devin/new"}) {
+		t.Fatal(state, f.smokes)
+	}
+}
+
+func TestEmbeddedBaseline(t *testing.T) {
+	f := newSyncFixture(t)
+	for name := range f.files {
+		if err := os.Remove(filepath.Join(f.dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"}]`})
+	f.checkRun(t, applied)
+	if !slices.Equal(f.smokes, []string{"/v1/messages new"}) {
+		t.Fatal(f.smokes)
+	}
+}
+
+func TestAccountErrorDoesNotRetry(t *testing.T) {
+	for _, code := range []int{401, 403} {
+		f := newSyncFixture(t)
+		f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"}]`})
+		f.smokeCode = code
+		state := f.checkRun(t, applied)
+		if len(state.Pending) != 0 || state.CoreUpgrade != nil || len(state.LastRun.Smoked) != 1 || state.LastRun.Smoked[0].Status != "account_error" {
+			t.Fatal(state)
+		}
+		f.checkRun(t, unchanged)
+		if len(f.smokes) != 1 {
+			t.Fatal(f.smokes)
+		}
+	}
+}
+
+func TestSmallSectionRename(t *testing.T) {
+	f := newSyncFixture(t)
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"new"}]`})
+	f.checkRun(t, applied)
+}
