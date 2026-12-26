@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/version"
 	"maps"
 	"os"
@@ -25,8 +26,8 @@ const (
 type holdReason string
 
 const (
-	smokeFailed    holdReason = "smoke_failed"
-	servedMissing  holdReason = "served_missing"
+	smokeFailed holdReason = "smoke_failed"
+
 	unknownSection holdReason = "unknown_section"
 	coreRejected   holdReason = "core_rejected"
 )
@@ -34,36 +35,67 @@ const (
 type smokeStatus string
 
 const (
+	accountError  smokeStatus = "account_error"
 	smokeOK       smokeStatus = "ok"
 	smokeDeferred smokeStatus = "deferred"
 	smokeFailure  smokeStatus = "failed"
 )
 
 type smokeResult struct {
+	detail string
 	modelRef
 	Status smokeStatus `json:"status"`
 	Code   int         `json:"code,omitempty"`
 }
 
 type runRecord struct {
-	StartedAt  time.Time     `json:"started_at"`
-	FinishedAt time.Time     `json:"finished_at"`
-	Outcome    runOutcome    `json:"outcome"`
-	Message    string        `json:"message"`
-	Added      []modelRef    `json:"added"`
-	Removed    []modelRef    `json:"removed"`
-	Smoked     []smokeResult `json:"smoked"`
+	StartedAt     time.Time     `json:"started_at"`
+	FinishedAt    time.Time     `json:"finished_at"`
+	Outcome       runOutcome    `json:"outcome"`
+	Message       string        `json:"message"`
+	Added         []modelRef    `json:"added"`
+	Removed       []modelRef    `json:"removed"`
+	ServedMissing []modelRef    `json:"served_missing,omitempty"`
+	Smoked        []smokeResult `json:"smoked"`
 }
 
 const unsupportedModel = "unsupported model or provider"
 
 type heldModel struct {
-	Section     string     `json:"section"`
+	modelRef
 	Reason      holdReason `json:"reason"`
 	Detail      string     `json:"detail"`
 	Since       time.Time  `json:"since"`
 	EntrySHA256 string     `json:"entry_sha256"`
 	CoreAtHold  string     `json:"core_at_hold"`
+}
+
+type holds map[modelRef]heldModel
+
+func (h holds) MarshalJSON() ([]byte, error) {
+	rows := make(map[string]heldModel, len(h))
+	for ref, model := range h {
+		rows[ref.Section+"/"+ref.ID] = model
+	}
+	return json.Marshal(rows)
+}
+
+func (h *holds) UnmarshalJSON(data []byte) error {
+	var rows map[string]heldModel
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return err
+	}
+	*h = make(holds, len(rows))
+	for key, model := range rows {
+		if model.Reason != smokeFailed && model.Reason != coreRejected {
+			continue
+		}
+		if model.ID == "" {
+			model.ID = key
+		} // Earlier v2 files used the bare ID as the key.
+		(*h)[model.modelRef] = model
+	}
+	return nil
 }
 
 type coreUpgrade struct {
@@ -76,6 +108,8 @@ type coreUpgrade struct {
 }
 
 type fileState struct {
+	RejectedSHA256  string    `json:"rejected_sha256,omitempty"`
+	RejectedAt      time.Time `json:"rejected_at,omitzero"`
 	SHA256          string    `json:"sha256"`
 	ConfirmedSHA256 string    `json:"confirmed_sha256"`
 	Source          string    `json:"source"`
@@ -93,7 +127,7 @@ type syncState struct {
 	Core            coreState            `json:"core"`
 	Files           map[string]fileState `json:"files"`
 	LastRun         runRecord            `json:"last_run"`
-	Held            map[string]heldModel `json:"held"`
+	Held            holds                `json:"held"`
 	Pending         []modelRef           `json:"pending,omitempty"`
 	UnknownSections []string             `json:"unknown_sections,omitempty"`
 	CoreUpgrade     *coreUpgrade         `json:"core_upgrade"`
@@ -115,7 +149,14 @@ func readSyncState(dir, linked string) (syncState, error) {
 		s.Files = make(map[string]fileState)
 	}
 	if s.Held == nil {
-		s.Held = make(map[string]heldModel)
+		s.Held = make(holds)
+	}
+	if s.Core.Linked != "" && s.Core.Linked != linked {
+		fmt.Fprintf(os.Stderr, "Catalog core changed from %s to %s. Retrying %d holds.\n", s.Core.Linked, linked, len(s.Held))
+		for ref, h := range s.Held {
+			h.CoreAtHold = ""
+			s.Held[ref] = h
+		}
 	}
 	s.Core.Linked = linked
 	return s, nil
@@ -152,18 +193,18 @@ func (s *syncState) signal(accounts map[string]bool, rejectedFiles []string) {
 			u.Reason = unknownSection
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(s.Held)) {
-		h := s.Held[id]
+	ids := make(map[string]bool)
+	for ref, h := range s.Held {
 		if h.Reason != coreRejected && !accounts[providerFor(h.Section)] {
 			continue
 		}
 		if h.Reason == smokeFailed && h.Detail != unsupportedModel {
 			continue
 		}
-		if u.Reason == "" {
+		if u.Reason == "" || h.Reason == coreRejected {
 			u.Reason = h.Reason
 		}
-		u.ModelIDs = append(u.ModelIDs, id)
+		ids[ref.ID] = true
 		sections[h.Section] = true
 	}
 	if len(rejectedFiles) > 0 {
@@ -173,6 +214,7 @@ func (s *syncState) signal(accounts map[string]bool, rejectedFiles []string) {
 		s.CoreUpgrade = nil
 		return
 	}
+	u.ModelIDs = slices.Sorted(maps.Keys(ids))
 	u.Sections = slices.Sorted(maps.Keys(sections))
 	s.CoreUpgrade = u
 }

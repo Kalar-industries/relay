@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -59,7 +60,7 @@ func (a catalogAPI) accounts(ctx context.Context) (map[string]bool, error) {
 	active := map[string]bool{}
 	for _, f := range body.Files {
 		if !f.Disabled && f.Status != "disabled" {
-			active[strings.ToLower(f.Provider)] = true
+			active[providerFor(strings.ToLower(strings.TrimSpace(f.Provider)))] = true
 		}
 	}
 	return active, nil
@@ -108,7 +109,9 @@ func (a catalogAPI) refresh(ctx context.Context) ([]string, error) {
 	return nil, nil
 }
 
-func (a catalogAPI) smoke(ctx context.Context, ref modelRef) (smokeResult, string) {
+var unsupportedRoute = regexp.MustCompile(`\b(unknown|unsupported) (model|provider)\b|\b(model|provider)( [a-z0-9._/:'"-]+)? (is )?(unknown|unsupported|not supported|not found|does not exist)\b|\b(model|provider)_not_found\b`)
+
+func (a catalogAPI) smoke(ctx context.Context, ref modelRef) smokeResult {
 	path := "/v1/chat/completions"
 	payload := map[string]any{"model": ref.ID, "max_tokens": 1, "messages": []map[string]string{{"role": "user", "content": "Hi"}}}
 	switch providerFor(ref.Section) {
@@ -126,16 +129,17 @@ func (a catalogAPI) smoke(ctx context.Context, ref modelRef) (smokeResult, strin
 	case err != nil, code >= 500, code == 429, code == 408:
 	case code >= 200 && code < 300:
 		result.Status = smokeOK
-	case strings.Contains(text, "quota"), strings.Contains(text, "timeout"), strings.Contains(text, "rate limit"):
+	case code == 401 || code == 403:
+		result.Status = accountError
 	case code == 400 || code == 404:
 		result.Status = smokeFailure
-		if (strings.Contains(text, "model") || strings.Contains(text, "provider")) &&
-			(strings.Contains(text, "unknown") || strings.Contains(text, "unsupported") || strings.Contains(text, "not supported") || strings.Contains(text, "not found") || strings.Contains(text, "does not exist")) {
-			return result, unsupportedModel
+		if unsupportedRoute.MatchString(text) {
+			result.detail = unsupportedModel
+		} else {
+			result.detail = fmt.Sprintf("HTTP %d", code)
 		}
-		return result, fmt.Sprintf("HTTP %d", code)
 	}
-	return result, ""
+	return result
 }
 
 func (s *catalogSync) fetch(ctx context.Context, spec catalogSpec) (*catalog, string, error) {

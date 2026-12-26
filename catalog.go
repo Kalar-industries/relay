@@ -44,6 +44,14 @@ var requiredSections = []string{"claude", "gemini", "vertex", "aistudio", "codex
 
 func providerFor(section string) string {
 	switch section {
+	case "gemini-interactions", "interactions":
+		return "gemini"
+	case "muse":
+		return "meta"
+	case "grok", "x-ai":
+		return "xai"
+	case "kimi-ai", "kimi.ai", "kimi.com":
+		return "kimi"
 	case "codex-free", "codex-team", "codex-plus", "codex-pro":
 		return "codex"
 	default:
@@ -174,28 +182,43 @@ func codexSlug(raw []byte) string {
 	return strings.TrimSpace(entry.Slug)
 }
 
-func (c *catalog) guard(next *catalog) error {
+// Match a catalog entry to a route. Requests always use the ID returned by the proxy.
+func (ref modelRef) route() string {
+	switch ref.Section {
+	case "copilot", "devin":
+		return ref.Section + "/" + ref.ID
+	default:
+		return ref.ID
+	}
+}
+
+func (c *catalog) guard(next *catalog, served map[string]bool) error {
 	for section, ids := range c.sections {
-		missing := 0
+		count, missing := 0, 0
 		for _, id := range ids {
-			if next.entries[modelRef{section, id}] == nil {
+			ref := modelRef{section, id}
+			if section == "codex-client" || !served[ref.route()] {
+				continue
+			}
+			count++
+			if next.entries[ref] == nil {
 				missing++
 			}
 		}
-		if missing*5 > len(ids) {
-			return fmt.Errorf("%s lost %d of %d models", section, missing, len(ids))
+		if count > 0 && len(next.sections[section]) == 0 || count >= 5 && missing*5 > count {
+			return fmt.Errorf("%s lost %d of %d models", section, missing, count)
 		}
 	}
 	return nil
 }
 
-func (c *catalog) without(name string, held map[string]heldModel) (*catalog, error) {
+func (c *catalog) without(name string, held holds) (*catalog, error) {
 	fields := maps.Clone(c.fields)
 	changed := false
 	for section, ids := range c.sections {
 		list := make([]json.RawMessage, 0, len(ids))
 		for _, id := range ids {
-			if h, ok := held[id]; ok && providerFor(h.Section) == providerFor(section) {
+			if _, ok := held[modelRef{section, id}]; ok {
 				continue
 			}
 			list = append(list, c.entries[modelRef{section, id}])
@@ -233,13 +256,13 @@ func (s catalogSet) difference(old catalogSet) []modelRef {
 	var out []modelRef
 	for _, spec := range catalogSources {
 		current, previous := s[spec.name], old[spec.name]
-		if current == nil || previous == nil {
+		if current == nil {
 			continue
 		}
 		for _, section := range slices.Sorted(maps.Keys(current.sections)) {
 			for _, id := range current.sections[section] {
 				ref := modelRef{section, id}
-				if previous.entries[ref] == nil {
+				if previous == nil || previous.entries[ref] == nil {
 					out = append(out, ref)
 				}
 			}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 func privateCatalogDir(dir string) error {
@@ -70,7 +71,9 @@ func beginSwap(dir string, active catalogSet, state *syncState) error {
 			return err
 		}
 	}
-	if err := state.save(backup); err != nil {
+	recovery := *state
+	recovery.LastRun = runRecord{StartedAt: state.LastRun.StartedAt, FinishedAt: time.Now().UTC(), Outcome: rolledBack, Message: "Recovered an interrupted catalog update"}
+	if err := recovery.save(backup); err != nil {
 		return err
 	}
 	if err := os.Rename(backup, filepath.Join(dir, ".rollback")); err != nil {

@@ -14,18 +14,19 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type syncFixture struct {
 	*catalogSync
-	mu                sync.Mutex
-	files             map[string]string
-	accounts, served  string
-	smokeCode         int
-	smokeBody         string
-	refreshes, smokes []string
-	releases          int
-	rejectFirst       bool
+	mu                       sync.Mutex
+	files                    map[string]string
+	accounts, before, served string
+	smokeCode                int
+	smokeBody                string
+	refreshes, smokes        []string
+	releases                 int
+	rejectFirst              bool
 }
 
 const baseClaude = `[{"id":"old"}]`
@@ -33,7 +34,7 @@ const baseClaude = `[{"id":"old"}]`
 func newSyncFixture(t *testing.T) *syncFixture {
 	t.Helper()
 	dir := privateDir(t, filepath.Join(t.TempDir(), "catalog-sync"))
-	f := &syncFixture{catalogSync: &catalogSync{dir: dir, linked: "v8.1.23"}, files: map[string]string{generalFile: testModels(map[string]string{"claude": baseClaude}), devinFile: testDevin, codexFile: testCodex}, accounts: `[{"provider":"claude"}]`, served: `[{"id":"old"},{"id":"new"}]`, smokeCode: 200, smokeBody: "{}"}
+	f := &syncFixture{catalogSync: &catalogSync{dir: dir, linked: "v8.1.23"}, files: map[string]string{generalFile: testModels(map[string]string{"claude": baseClaude}), devinFile: testDevin, codexFile: testCodex}, accounts: `[{"provider":"claude"}]`, before: baseClaude, served: `[{"id":"old"},{"id":"new"}]`, smokeCode: 200, smokeBody: "{}"}
 	for name, data := range f.files {
 		writePrivate(t, filepath.Join(dir, name), []byte(data))
 	}
@@ -62,14 +63,19 @@ func newSyncFixture(t *testing.T) *syncFixture {
 				t.Error("missing catalog or invalid method")
 			}
 			f.refreshes = append(f.refreshes, string(raw))
-			if f.rejectFirst && len(f.refreshes) == 1 {
+			if f.rejectFirst {
+				f.rejectFirst = false
 				w.WriteHeader(502)
 				io.WriteString(w, `{"catalogs":{"catalog":{"error":"invalid"},"codex-catalog":{},"devin-catalog":{}}}`)
 				return
 			}
 			io.WriteString(w, `{"catalogs":{"catalog":{"refreshed":true},"codex-catalog":{"refreshed":true},"devin-catalog":{"refreshed":true}}}`)
 		case "/v1/models":
-			fmt.Fprintf(w, `{"data":%s}`, f.served)
+			served := f.before
+			if len(f.refreshes) > 0 && f.refreshes[len(f.refreshes)-1] != testModels(map[string]string{"claude": baseClaude}) {
+				served = f.served
+			}
+			fmt.Fprintf(w, `{"data":%s}`, served)
 		case "/v1/messages", "/v1/chat/completions", "/v1/responses":
 			var body struct {
 				Model    string
@@ -173,33 +179,44 @@ func TestSyncSmokesOncePerServedID(t *testing.T) {
 	f.accounts = `[{"provider":"claude"},{"provider":"codex"},{"provider":"gemini"}]`
 	f.served = `[{"id":"old"},{"id":"new"},{"id":"code"},{"id":"gem"}]`
 	state := f.checkRun(t, applied)
-	if !slices.Equal(f.smokes, []string{"/v1/messages new", "/v1/responses code", "/v1/chat/completions gem"}) || len(state.LastRun.Smoked) != 3 || len(state.Held) > 0 {
+	if !slices.Equal(f.smokes, []string{"/v1/responses code", "/v1/chat/completions gem", "/v1/messages new"}) || len(state.LastRun.Smoked) != 3 || len(state.Held) > 0 {
 		t.Fatal(f.smokes, state.LastRun)
 	}
 }
 
-func TestSyncMissingModelRetriesChangedEntry(t *testing.T) {
+func TestSyncMissingPaidTierIsInformational(t *testing.T) {
 	f := newSyncFixture(t)
-	old := f.files[generalFile]
-	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"},{"id":"bad"}]`})
-	state := f.checkRun(t, partial)
-	if len(f.refreshes) != 3 || f.refreshes[1] != old || strings.Contains(f.refreshes[2], "bad") || !strings.Contains(f.refreshes[2], "new") || len(f.smokes) != 1 {
-		t.Fatal("rollback or retry", f.refreshes, f.smokes)
-	}
-	if state.Held["bad"].Reason != servedMissing || state.CoreUpgrade == nil || state.CoreUpgrade.Target != "v8.1.38" || len(state.LastRun.Added) != 1 {
+	f.accounts = `[{"provider":"codex","plan_type":"free"}]`
+	f.served = baseClaude
+	f.files[generalFile] = testModels(map[string]string{"claude": baseClaude, "codex-pro": `[{"id":"paid"}]`})
+	state := f.checkRun(t, applied)
+	if len(f.refreshes) != 1 || len(f.smokes) != 0 || len(state.Held) != 0 || state.CoreUpgrade != nil ||
+		!slices.Equal(state.LastRun.ServedMissing, []modelRef{{"codex-pro", "paid"}}) {
 		t.Fatal(state)
 	}
+}
+
+func TestSyncChangedEntryRetriesHold(t *testing.T) {
+	f := newSyncFixture(t)
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"}]`})
+	f.smokeCode = 404
+	f.smokeBody = `{"error":"unknown model"}`
+	state := f.checkRun(t, partial)
+	if state.CoreUpgrade == nil || state.CoreUpgrade.Target != "v8.1.38" {
+		t.Fatal(state)
+	}
+	f.served = baseClaude
 	f.accounts = "[]"
 	if state = f.checkRun(t, unchanged); state.CoreUpgrade != nil {
-		t.Fatal("no account should request a model upgrade", state)
+		t.Fatal(state)
 	}
 	f.accounts = `[{"provider":"claude"}]`
-	f.served = `[{"id":"old"},{"id":"new"},{"id":"bad"}]`
-	f.checkRun(t, unchanged)
-	f.files[generalFile] = strings.Replace(f.files[generalFile], `"bad"`, `"bad","display_name":"Updated"`, 1)
+	f.smokeCode = 200
+	f.files[generalFile] = strings.Replace(f.files[generalFile], `"new"`, `"new","display_name":"Updated"`, 1)
+	f.served = `[{"id":"old"},{"id":"new"}]`
 	state = f.checkRun(t, applied)
 	if len(state.Held) != 0 || state.CoreUpgrade != nil || len(f.smokes) != 2 {
-		t.Fatal("did not retry changed model", state)
+		t.Fatal(state)
 	}
 }
 
@@ -231,6 +248,7 @@ func TestSyncRejectedOrUnavailable(t *testing.T) {
 
 func TestSyncOnlyActiveProviders(t *testing.T) {
 	f := newSyncFixture(t)
+	f.served = baseClaude
 	f.accounts = `[{"provider":"claude"},{"provider":"devin","disabled":true}]`
 	f.files[devinFile] = `{"devin":[{"id":"worker"},{"id":"old"},{"id":"unserved"}]}`
 	f.files[generalFile] = testModels(map[string]string{"claude": baseClaude, "gemini-cli": `[{"id":"gem"}]`, "copilot": `[{"id":"unserved"}]`})
@@ -258,7 +276,7 @@ func TestSyncRetriesAfterUpgrade(t *testing.T) {
 				f.smokeBody = `{"error":"unknown provider for model"}`
 			}
 			state := f.checkRun(t, partial)
-			if state.Held["new"].Reason != reason || state.CoreUpgrade == nil {
+			if state.Held[modelRef{"claude", "new"}].Reason != reason || state.CoreUpgrade == nil {
 				t.Fatal(state)
 			}
 			f.linked = "v8.1.38"
@@ -274,10 +292,11 @@ func TestSyncRetriesAfterUpgrade(t *testing.T) {
 func TestSyncCoreRejectsInactiveProvider(t *testing.T) {
 	f := newSyncFixture(t)
 	f.accounts = "[]"
+	f.served = baseClaude
 	f.rejectFirst = true
 	f.files[generalFile] = testModels(map[string]string{"claude": baseClaude, "copilot": `[{"id":"new"}]`})
 	state := f.checkRun(t, partial)
-	if state.CoreUpgrade == nil || state.Held["new"].Reason != coreRejected {
+	if state.CoreUpgrade == nil || state.Held[modelRef{"copilot", "new"}].Reason != coreRejected {
 		t.Fatal(state)
 	}
 	f.linked = "v8.1.38"
@@ -295,7 +314,7 @@ func TestSyncDeferredFailureWithdrawsModel(t *testing.T) {
 	f.smokeCode = 400
 	f.smokeBody = `{"error":"unsupported model"}`
 	state := f.checkRun(t, partial)
-	if len(state.Pending) != 0 || state.Held["new"].Reason != smokeFailed || len(f.refreshes) != 2 || strings.Contains(f.refreshes[1], "new") {
+	if len(state.Pending) != 0 || state.Held[modelRef{"claude", "new"}].Reason != smokeFailed || len(f.refreshes) != 2 || strings.Contains(f.refreshes[1], "new") {
 		t.Fatal(state, f.refreshes)
 	}
 }
@@ -364,4 +383,90 @@ func TestSmallSectionRename(t *testing.T) {
 	f := newSyncFixture(t)
 	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"new"}]`})
 	f.checkRun(t, applied)
+}
+
+func TestRemovalGuardExpiresPerFile(t *testing.T) {
+	f := newSyncFixture(t)
+	old := `[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"e"}]`
+	writePrivate(t, filepath.Join(f.dir, generalFile), []byte(testModels(map[string]string{"claude": old})))
+	f.before, f.served = old, old
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"a"},{"id":"b"},{"id":"c"}]`})
+	f.files[devinFile] = `{"devin":[{"id":"worker"},{"id":"another"}]}`
+	state := f.checkRun(t, partial)
+	file := state.Files[generalFile]
+	if file.RejectedSHA256 != digest([]byte(f.files[generalFile])) || state.Files[devinFile].SHA256 != digest([]byte(f.files[devinFile])) || file.SHA256 == file.RejectedSHA256 {
+		t.Fatal(state.Files)
+	}
+	f.checkRun(t, rejected)
+	file.RejectedAt = time.Now().Add(-24 * time.Hour)
+	state.Files[generalFile] = file
+	if err := state.save(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	state = f.checkRun(t, applied)
+	if state.Files[generalFile].SHA256 != file.RejectedSHA256 || state.Files[generalFile].RejectedSHA256 != "" {
+		t.Fatal(state.Files)
+	}
+}
+
+func TestCoreDowngradeRetriesAllHolds(t *testing.T) {
+	f := newSyncFixture(t)
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old"},{"id":"new"}]`})
+	f.smokeCode = 400
+	state := f.checkRun(t, partial)
+	state.Core.Linked = "v8.1.38"
+	if err := state.save(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	f.smokeCode = 200
+	state = f.checkRun(t, applied)
+	if len(state.Held) != 0 || len(f.smokes) != 2 || state.Core.Linked != f.linked {
+		t.Fatal(state)
+	}
+}
+
+func TestUnknownSectionsUseActiveAccountAliases(t *testing.T) {
+	for alias, section := range map[string]string{"muse": "meta", "gemini-interactions": "gemini", "kimi-ai": "kimi", "kimi.ai": "kimi", "kimi.com": "kimi", "grok": "xai", "x-ai": "xai", "qwen": "qwen"} {
+		f := newSyncFixture(t)
+		f.accounts = fmt.Sprintf(`[{"provider":%q}]`, alias)
+		accounts, err := f.api.accounts(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := syncState{UnknownSections: []string{section}}
+		state.signal(accounts, nil)
+		if state.CoreUpgrade == nil || state.CoreUpgrade.Reason != unknownSection {
+			t.Fatal(alias)
+		}
+		state.signal(map[string]bool{}, nil)
+		if state.CoreUpgrade != nil {
+			t.Fatal(alias)
+		}
+	}
+}
+
+func TestCrashRecoveryHasOutcome(t *testing.T) {
+	f := newSyncFixture(t)
+	state, err := readSyncState(f.dir, f.linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := readActive(f.dir, &state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := privateDir(t, filepath.Join(f.dir, ".staging"))
+	for name, c := range active {
+		writePrivate(t, filepath.Join(stage, name), c.raw)
+	}
+	if err = beginSwap(f.dir, active, &state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = recoverCatalogs(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	state, err = readSyncState(f.dir, f.linked)
+	if err != nil || state.LastRun.Outcome != rolledBack || state.LastRun.FinishedAt.IsZero() {
+		t.Fatal(state, err)
+	}
 }

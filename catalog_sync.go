@@ -64,8 +64,10 @@ func (s *catalogSync) check(ctx context.Context) (runRecord, error) {
 	record.FinishedAt = time.Now().UTC()
 	state.signal(job.accounts, job.rejectedFiles)
 	if outcome == applied || outcome == partial || outcome == unchanged {
-		record.Added = job.staged.difference(active)
-		record.Removed = active.difference(job.staged)
+		if len(active) > 0 {
+			record.Added = job.staged.difference(active)
+			record.Removed = active.difference(job.staged)
+		}
 		for name, c := range job.staged {
 			f := state.Files[name]
 			f.SHA256 = digest(c.raw)
@@ -93,25 +95,27 @@ type catalogRun struct {
 	*catalogSync
 	state                         *syncState
 	active, upstreamFiles, staged catalogSet
-	accounts                      map[string]bool
+	accounts, before              map[string]bool
 	tested                        map[string]smokeResult
 	rejectedFiles                 []string
 	swapped                       bool
 }
 
 func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
+	var skipped error
+	skipOutcome := rejected
 	for _, spec := range catalogSources {
 		c, url, err := j.fetch(ctx, spec)
 		if err != nil {
 			if errors.Is(err, errFetch) {
-				return fetchFailed, fmt.Errorf("%s: %w", spec.name, err)
+				skipOutcome = fetchFailed
 			}
-			return rejected, fmt.Errorf("%s: %w", spec.name, err)
-		}
-		if prior := j.active[spec.name]; prior != nil {
-			if err = prior.guard(c); err != nil {
-				return rejected, err
+			skipped = fmt.Errorf("%s: %w", spec.name, err)
+			if j.active[spec.name] == nil {
+				return skipOutcome, skipped
 			}
+			j.upstreamFiles[spec.name] = j.active[spec.name]
+			continue
 		}
 		j.upstreamFiles[spec.name] = c
 		f := j.state.Files[spec.name]
@@ -123,21 +127,48 @@ func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
 	if err != nil {
 		return fetchFailed, err
 	}
+	j.before, err = j.api.served(ctx)
+	if err != nil {
+		return fetchFailed, err
+	}
 	j.accounts = accounts
+	for name, prior := range j.active {
+		next := j.upstreamFiles[name]
+		if prior == next {
+			continue
+		}
+		f := j.state.Files[name]
+		if err = prior.guard(next, j.before); err != nil {
+			sha := digest(next.raw)
+			if f.RejectedSHA256 != sha {
+				f.RejectedSHA256, f.RejectedAt = sha, f.FetchedAt
+			}
+			if f.FetchedAt.Sub(f.RejectedAt) < 24*time.Hour {
+				skipped = err
+				j.upstreamFiles[name] = prior
+				j.state.Files[name] = f
+				continue
+			}
+		}
+		f.RejectedSHA256, f.RejectedAt = "", time.Time{}
+		j.state.Files[name] = f
+	}
 	j.state.UnknownSections = j.upstreamFiles[generalFile].unknown
 	held := maps.Clone(j.state.Held)
-	for id, h := range held {
-		entry := j.upstreamFiles.entry(modelRef{h.Section, id})
-		if entry == nil {
-			delete(j.state.Held, id)
-			delete(held, id)
+	for ref, h := range held {
+		name := generalFile
+		switch ref.Section {
+		case "codex-client":
+			name = codexFile
+		case "devin":
+			name = devinFile
+		}
+		if j.upstreamFiles[name] == j.active[name] {
 			continue
 		}
-		if h.Reason != coreRejected && !accounts[providerFor(h.Section)] {
-			continue
-		}
-		if h.CoreAtHold != j.linked || h.EntrySHA256 != digest(entry) {
-			delete(held, id)
+		entry := j.upstreamFiles.entry(ref)
+		if entry == nil || h.CoreAtHold != j.linked || h.EntrySHA256 != digest(entry) {
+			delete(held, ref)
 		}
 	}
 	for pass := 0; ; pass++ {
@@ -147,13 +178,17 @@ func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
 		}
 		failures, err := j.publish(ctx, changed)
 		if len(failures) == 0 && err == nil {
-			if pass > 0 {
-				return partial, nil
-			}
-			if !changed {
+			j.state.Held = held
+			switch {
+			case pass > 0 || changed && skipped != nil:
+				return partial, skipped
+			case changed:
+				return applied, nil
+			case skipped != nil:
+				return skipOutcome, skipped
+			default:
 				return unchanged, nil
 			}
-			return applied, nil
 		}
 		maps.Copy(j.state.Held, failures)
 		if changed {
@@ -168,32 +203,38 @@ func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
 	}
 }
 
-func (j *catalogRun) publish(ctx context.Context, changed bool) (map[string]heldModel, error) {
-	added := j.staged.difference(j.active)
-	if !changed {
-		return j.verify(ctx, added, false)
-	}
-	if err := beginSwap(j.dir, j.active, j.state); err != nil {
-		return nil, err
-	}
-	j.swapped = true
-	failed, err := j.api.refresh(ctx)
-	j.rejectedFiles = failed
-	if err == nil {
-		return j.verify(ctx, added, true)
-	}
-	failures := map[string]heldModel{}
-	for _, name := range failed {
-		for _, ref := range added {
-			if j.staged[name].entries[ref] != nil {
-				failures[ref.ID] = j.hold(ref, coreRejected, "catalog rejected by core")
+func (j *catalogRun) publish(ctx context.Context, changed bool) (holds, error) {
+	served := j.before
+	if changed {
+		if err := beginSwap(j.dir, j.active, j.state); err != nil {
+			return nil, err
+		}
+		j.swapped = true
+		failed, err := j.api.refresh(ctx)
+		if err != nil {
+			j.rejectedFiles = failed
+			failures := holds{}
+			for _, name := range failed {
+				if j.active[name] == nil {
+					continue
+				}
+				for _, ref := range j.staged.difference(j.active) {
+					if j.staged[name].entries[ref] != nil {
+						failures[ref] = j.hold(ref, coreRejected, "catalog rejected by core")
+					}
+				}
 			}
+			return failures, err
+		}
+		served, err = j.api.served(ctx)
+		if err != nil {
+			return nil, err
 		}
 	}
-	return failures, err
+	return j.verify(ctx, served)
 }
 
-func (j *catalogRun) stage(held map[string]heldModel) (bool, error) {
+func (j *catalogRun) stage(held holds) (bool, error) {
 	dir := filepath.Join(j.dir, ".staging")
 	if err := privateCatalogDir(dir); err != nil {
 		return false, err
@@ -240,49 +281,60 @@ func (s catalogSet) entry(ref modelRef) []byte {
 }
 
 func (j *catalogRun) hold(ref modelRef, reason holdReason, detail string) heldModel {
-	return heldModel{Section: ref.Section, Reason: reason, Detail: detail, Since: time.Now().UTC(), EntrySHA256: digest(j.upstreamFiles.entry(ref)), CoreAtHold: j.linked}
+	return heldModel{modelRef: ref, Reason: reason, Detail: detail, Since: time.Now().UTC(), EntrySHA256: digest(j.upstreamFiles.entry(ref)), CoreAtHold: j.linked}
 }
 
-func (j *catalogRun) verify(ctx context.Context, added []modelRef, changed bool) (map[string]heldModel, error) {
-	candidates := append(slices.Clone(added), j.state.Pending...)
-	if !changed && len(candidates) == 0 {
-		return nil, nil
+func (j *catalogRun) verify(ctx context.Context, served map[string]bool) (holds, error) {
+	run := &j.state.LastRun
+	run.ServedMissing = nil
+	routes := map[string][]modelRef{}
+	for _, ref := range j.staged.difference(j.active) {
+		if ref.Section == "codex-client" {
+			continue
+		}
+		id := ref.route()
+		if !served[id] {
+			run.ServedMissing = append(run.ServedMissing, ref)
+		} else if !j.before[id] {
+			routes[id] = append(routes[id], ref)
+		}
 	}
-	served, err := j.api.served(ctx)
-	if err != nil {
-		return nil, err
+	for _, ref := range j.state.Pending {
+		id := ref.route()
+		if served[id] && j.staged.entry(ref) != nil && !slices.Contains(routes[id], ref) {
+			routes[id] = append(routes[id], ref)
+		}
 	}
-	failures := map[string]heldModel{}
+	failures := holds{}
 	var pending []modelRef
-	for _, ref := range candidates {
-		if j.staged.entry(ref) == nil {
+	for _, id := range slices.Sorted(maps.Keys(served)) {
+		refs := routes[id]
+		if j.before[id] && len(refs) == 0 {
 			continue
 		}
-		if !j.accounts[providerFor(ref.Section)] {
-			if h, ok := j.state.Held[ref.ID]; ok && h.Section == ref.Section && h.Reason == coreRejected {
-				delete(j.state.Held, ref.ID)
+		target := modelRef{ID: id}
+		for _, ref := range refs {
+			target.Section = ref.Section
+			if ref.Section == "claude" || providerFor(ref.Section) == "codex" {
+				break
 			}
-			continue
 		}
-		if !served[ref.ID] {
-			failures[ref.ID] = j.hold(ref, servedMissing, "not listed by /v1/models")
-			continue
-		}
-		result, done := j.tested[ref.ID]
+		result, done := j.tested[id]
 		if !done {
-			var detail string
-			result, detail = j.api.smoke(ctx, ref)
-			j.state.LastRun.Smoked = append(j.state.LastRun.Smoked, result)
-			j.tested[ref.ID] = result
-			if result.Status == smokeFailure {
-				failures[ref.ID] = j.hold(ref, smokeFailed, detail)
+			result = j.api.smoke(ctx, target)
+			run.Smoked = append(run.Smoked, result)
+			j.tested[id] = result
+		}
+		switch result.Status {
+		case smokeFailure:
+			if len(refs) == 0 {
+				return nil, errors.New("failed smoke for a route with no catalog entry")
 			}
-		}
-		if result.Status == smokeDeferred && !slices.Contains(pending, ref) {
-			pending = append(pending, ref)
-		}
-		if result.Status == smokeOK {
-			delete(j.state.Held, ref.ID)
+			for _, ref := range refs {
+				failures[ref] = j.hold(ref, smokeFailed, result.detail)
+			}
+		case smokeDeferred:
+			pending = append(pending, refs...)
 		}
 	}
 	if len(failures) == 0 {
