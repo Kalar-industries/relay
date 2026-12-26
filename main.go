@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -32,7 +33,7 @@ func main() {
 	checkUpdate := flag.Bool("check-update", false, "check upstream stable release without installing")
 	version := flag.Bool("version", false, "show linked SDK version without loading settings")
 	path := flag.String("config", "", "private config path")
-	local := flag.Bool("local-model", false, "use embedded model catalogs")
+	local := flag.Bool("local-model", false, "sync and verify local model catalogs")
 	watch := flag.Bool("exit-on-stdin-close", false, "stop when the desktop app closes its pipe")
 	var m maintenance
 	flag.StringVar(&m.migrateFrom, "migrate-from", "", "copy routing, Claude API keys and model aliases from an old proxy config into -config")
@@ -94,6 +95,17 @@ func run(path string, local bool, lifetime io.Reader) error {
 	if err = os.Unsetenv("MANAGEMENT_PASSWORD"); err != nil {
 		return err
 	}
+	var catalogs *catalogSync
+	if local {
+		catalogs, err = prepareCatalogSync(snap)
+		if err != nil {
+			return err
+		}
+	}
+	return serve(snap, lifetime, catalogs)
+}
+
+func serve(snap *snapshot, lifetime io.Reader, catalogs *catalogSync) error {
 	dir, err := os.MkdirTemp("", "cpa-launcher-")
 	if err != nil {
 		return err
@@ -105,12 +117,6 @@ func run(path string, local bool, lifetime io.Reader) error {
 	}
 	if err = config.SaveConfigPreserveComments(runtimePath, snap.cfg); err != nil {
 		return err
-	}
-	if local {
-		snap.cfg.Models, err = localCatalogs(filepath.Dir(snap.path))
-		if err != nil {
-			return err
-		}
 	}
 	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -130,8 +136,24 @@ func run(path string, local bool, lifetime io.Reader) error {
 	})
 	routes := api.WithRouterConfigurator(func(engine *gin.Engine, base *handlers.BaseAPIHandler, _ *config.Config) {
 		installFeatures(engine, snap, base.AuthManager, history)
+		if catalogs != nil {
+			engine.POST("/relay/catalog-sync", func(c *gin.Context) {
+				result, err := catalogs.run(ctx)
+				if err != nil {
+					c.AbortWithStatus(500)
+					return
+				}
+				c.JSON(200, result)
+			})
+		}
 	})
-	service, err := cliproxy.NewBuilder().WithConfig(snap.cfg).WithConfigPath(runtimePath).WithServerOptions(option, routes, api.WithMiddleware(history.captureClient)).Build()
+	var background sync.WaitGroup
+	hooks := cliproxy.Hooks{OnAfterStart: func(*cliproxy.Service) {
+		if catalogs != nil {
+			background.Go(func() { catalogs.schedule(ctx) })
+		}
+	}}
+	service, err := cliproxy.NewBuilder().WithHooks(hooks).WithConfig(snap.cfg).WithConfigPath(runtimePath).WithServerOptions(option, routes, api.WithMiddleware(history.captureClient)).Build()
 	if err != nil {
 		return err
 	}
@@ -139,6 +161,7 @@ func run(path string, local bool, lifetime io.Reader) error {
 	err = service.Run(ctx)
 	stopping := ctx.Err() != nil
 	cancel()
+	background.Wait()
 	if logins != nil {
 		logins.wait()
 	}
@@ -310,13 +333,19 @@ func localCatalogs(root string) (config.ModelCatalogs, error) {
 	if err != nil || private(info, true) != nil {
 		return models, errors.New("catalog-sync must be a private directory")
 	}
+	missing := 0
 	for name, field := range map[string]*string{"models.json": &models.Catalog, "codex_client_models.json": &models.CodexCatalog, "devin_models.json": &models.DevinCatalog} {
 		path := filepath.Join(dir, name)
 		info, err := os.Lstat(path)
-		if err != nil || private(info, false) != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			missing++
+		} else if err != nil || private(info, false) != nil {
 			return models, fmt.Errorf("missing or unsafe local catalog: %s", name)
 		}
 		*field = path
+	}
+	if missing != 0 && missing != len(catalogSources) {
+		return models, errors.New("incomplete catalog set")
 	}
 	return models, nil
 }

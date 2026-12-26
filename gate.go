@@ -36,6 +36,7 @@ var policy = map[route]access{
 	{http.MethodGet, "/relay/requests"}:                     managementAccess,
 	{http.MethodGet, "/relay/version"}:                      managementAccess,
 	{http.MethodGet, "/relay/update"}:                       managementAccess,
+	{http.MethodPost, "/relay/catalog-sync"}:                managementAccess,
 	{http.MethodPost, "/relay/probe"}:                       managementAccess,
 	{http.MethodPost, "/relay/account"}:                     managementAccess,
 	{http.MethodPost, "/relay/credits"}:                     managementAccess,
