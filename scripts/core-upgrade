@@ -104,8 +104,11 @@ else:
         sys.exit("Target must be newer than the linked core")
     try:
         seen = json.loads(pathlib.Path(sys.argv[2]).read_bytes())
-        failed, failures = version(seen["failed_target"]), int(seen.get("failures", 2))
-    except (OSError, ValueError, KeyError, TypeError, SystemExit):
+        failures = seen.get("failures", 2)
+        if type(failures) is not int or failures < 0:
+            raise ValueError("failures")
+        failed = version(seen["failed_target"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, SystemExit):
         failed, failures = None, 0
     # A live-verification failure may be transient (429, slow catalog check),
     # so a target is skipped after its second failure or an older target at once.
@@ -154,6 +157,8 @@ path, target = pathlib.Path(sys.argv[1]), sys.argv[2]
 try:
     seen = json.loads(path.read_bytes())
 except (OSError, ValueError):
+    seen = {}
+if not isinstance(seen, dict) or type(seen.get("failures", 1)) is not int or seen.get("failures", 1) < 0:
     seen = {}
 count = seen.get("failures", 1) + 1 if seen.get("failed_target") == target else 1
 if sys.argv[3] == "unsupported target":
