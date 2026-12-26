@@ -10,8 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
 )
 
 type catalogSync struct {
@@ -20,7 +23,7 @@ type catalogSync struct {
 	upstream    *http.Client
 	mu          sync.Mutex
 	running     *catalogCheck
-	// Keep the original served IDs and disk backup across a failed refresh request.
+	// Keep the staged catalogs and disk backup across a failed refresh request.
 	unverified *catalogRun
 }
 
@@ -207,10 +210,14 @@ func (j *catalogRun) prepare(ctx context.Context) (runOutcome, error) {
 }
 
 func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
-	if !j.swapped {
-		if outcome, err := j.prepare(ctx); err != nil {
-			return outcome, err
+	if j.swapped {
+		before, err := j.api.served(ctx)
+		if err != nil {
+			return fetchFailed, err
 		}
+		j.before = before
+	} else if outcome, err := j.prepare(ctx); err != nil {
+		return outcome, err
 	}
 	j.unverified = nil
 	for pass := 0; ; pass++ {
@@ -287,7 +294,7 @@ func (j *catalogRun) publish(ctx context.Context, changed bool) (holds, error) {
 			return nil, err
 		}
 	}
-	return j.verify(ctx, served)
+	return j.verify(ctx, served), nil
 }
 
 func (j *catalogRun) stage() (bool, error) {
@@ -348,42 +355,85 @@ func (j *catalogRun) hold(ref modelRef, reason holdReason, detail string) heldMo
 	return heldModel{modelRef: ref, Reason: reason, Detail: detail, Since: time.Now().UTC(), EntrySHA256: digest(j.upstreamFiles.entry(ref)), CoreAtHold: j.linked}
 }
 
-func (j *catalogRun) verify(ctx context.Context, served map[string]bool) (holds, error) {
+// Keep the published ID for requests and the source ID for catalog holds.
+func servedRoutes(refs []modelRef, served, accounts map[string]bool) map[string][]string {
+	known := map[string]bool{}
+	for _, ref := range refs {
+		if ref.Section != "codex-client" {
+			known[ref.route()] = true
+		}
+	}
+	routes := map[string][]string{}
+	mapped := map[string]bool{}
+	for provider := range accounts {
+		for _, model := range cliproxy.GlobalModelRegistry().GetAvailableModelsByProvider(provider) {
+			if !served[model.ID] {
+				continue
+			}
+			source := model.OAuthAliasSource
+			if source == "" && !known[model.ID] {
+				source = model.MetadataModelID
+			}
+			if source != "" && !slices.Contains(routes[source], model.ID) {
+				routes[source] = append(routes[source], model.ID)
+				mapped[model.ID] = true
+			}
+		}
+	}
+	for id := range served {
+		if mapped[id] {
+			continue
+		}
+		source := id
+		if prefix, base, ok := strings.Cut(id, "/"); ok && !known[id] && prefix != "copilot" && prefix != "devin" {
+			source = base
+		}
+		routes[source] = append(routes[source], id)
+	}
+	return routes
+}
+
+func (j *catalogRun) verify(ctx context.Context, served map[string]bool) holds {
 	run := &j.state.LastRun
 	run.ServedMissing = nil
 	run.Added = nil
 	run.Removed = nil
+	entries := j.staged.difference(nil)
+	published := servedRoutes(entries, served, j.accounts)
 	routes := map[string][]modelRef{}
-	existing := map[string][]modelRef{}
-	for _, ref := range j.staged.difference(nil) {
+	var pending []modelRef
+	for _, ref := range entries {
 		if ref.Section == "codex-client" {
 			continue
 		}
-		id := ref.route()
-		if j.active.entry(ref) != nil {
-			if served[id] && !j.before[id] {
-				existing[id] = append(existing[id], ref)
+		prior := j.active.entry(ref)
+		retry := slices.Contains(j.state.Pending, ref)
+		ids := published[ref.route()]
+		if len(ids) == 0 {
+			if retry {
+				pending = append(pending, ref)
 			}
-		} else if !served[id] {
-			run.ServedMissing = append(run.ServedMissing, ref)
-		} else if !j.before[id] {
-			routes[id] = append(routes[id], ref)
+			if prior == nil {
+				run.ServedMissing = append(run.ServedMissing, ref)
+			}
+			continue
 		}
-	}
-	for _, ref := range j.state.Pending {
-		id := ref.route()
-		if served[id] && (ref.Section == "" || j.staged.entry(ref) != nil) && !slices.Contains(routes[id], ref) {
-			routes[id] = append(routes[id], ref)
+		if !retry && bytes.Equal(prior, j.staged.entry(ref)) {
+			continue
+		}
+		for _, id := range ids {
+			if retry || !j.before[id] {
+				routes[id] = append(routes[id], ref)
+			}
 		}
 	}
 	failures := holds{}
-	var pending []modelRef
 	for _, id := range slices.Sorted(maps.Keys(served)) {
 		refs := routes[id]
 		if len(refs) == 0 {
-			refs = existing[id]
-		}
-		if j.before[id] && len(refs) == 0 {
+			if !j.before[id] {
+				run.Added = append(run.Added, modelRef{ID: id})
+			}
 			continue
 		}
 		target := modelRef{ID: id}
@@ -404,17 +454,15 @@ func (j *catalogRun) verify(ctx context.Context, served map[string]bool) (holds,
 		}
 		switch result.Status {
 		case smokeFailure:
-			if len(refs) == 0 {
-				return nil, errors.New("failed smoke for a route with no catalog entry")
-			}
 			for _, ref := range refs {
 				failures[ref] = j.hold(ref, smokeFailed, result.detail)
 			}
 		case smokeDeferred:
-			if len(refs) == 0 {
-				refs = []modelRef{target}
+			for _, ref := range refs {
+				if !slices.Contains(pending, ref) {
+					pending = append(pending, ref)
+				}
 			}
-			pending = append(pending, refs...)
 		}
 	}
 	if len(failures) == 0 {
@@ -426,5 +474,5 @@ func (j *catalogRun) verify(ctx context.Context, served map[string]bool) (holds,
 			}
 		}
 	}
-	return failures, nil
+	return failures
 }
