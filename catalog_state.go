@@ -26,8 +26,7 @@ const (
 type holdReason string
 
 const (
-	smokeFailed holdReason = "smoke_failed"
-
+	smokeFailed    holdReason = "smoke_failed"
 	unknownSection holdReason = "unknown_section"
 	coreRejected   holdReason = "core_rejected"
 )
@@ -90,9 +89,10 @@ func (h *holds) UnmarshalJSON(data []byte) error {
 		if model.Reason != smokeFailed && model.Reason != coreRejected {
 			continue
 		}
+		// Earlier v2 files used the bare ID as the key.
 		if model.ID == "" {
 			model.ID = key
-		} // Earlier v2 files used the bare ID as the key.
+		}
 		(*h)[model.modelRef] = model
 	}
 	return nil

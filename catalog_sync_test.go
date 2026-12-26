@@ -489,3 +489,14 @@ func TestTransientRefreshDoesNotRejectNewModels(t *testing.T) {
 		t.Fatal(state, f.refreshes, f.smokes)
 	}
 }
+
+func TestNewlyServedExistingEntryUsesSection(t *testing.T) {
+	f := newSyncFixture(t)
+	f.before = "[]"
+	f.served = baseClaude
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"old","display_name":"Updated"}]`})
+	state := f.checkRun(t, applied)
+	if !slices.Equal(f.smokes, []string{"/v1/messages old"}) || !slices.Equal(state.LastRun.Added, []modelRef{{"claude", "old"}}) {
+		t.Fatal(f.smokes, state.LastRun)
+	}
+}

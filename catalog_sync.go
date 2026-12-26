@@ -20,6 +20,8 @@ type catalogSync struct {
 	upstream    *http.Client
 	mu          sync.Mutex
 	running     *catalogCheck
+	// Keep the original served IDs and disk backup across a failed refresh request.
+	unverified *catalogRun
 }
 
 type catalogCheck struct {
@@ -54,6 +56,11 @@ func (s *catalogSync) check(ctx context.Context, startedAt time.Time) (runRecord
 	if err := privateCatalogDir(s.dir); err != nil {
 		return runRecord{}, err
 	}
+	defer os.RemoveAll(filepath.Join(s.dir, ".staging"))
+	if job := s.unverified; job != nil {
+		job.state.LastRun = runRecord{StartedAt: startedAt}
+		return job.execute(ctx)
+	}
 	restored, err := recoverCatalogs(s.dir)
 	if err != nil {
 		return runRecord{}, err
@@ -72,27 +79,30 @@ func (s *catalogSync) check(ctx context.Context, startedAt time.Time) (runRecord
 			return runRecord{}, err
 		}
 	}
-	defer os.RemoveAll(filepath.Join(s.dir, ".staging"))
 	s.checkRelease(ctx, &state)
-	job := catalogRun{catalogSync: s, state: &state, active: active, upstreamFiles: catalogSet{}, tested: map[string]smokeResult{}}
-	outcome, err := job.apply(ctx)
+	job := catalogRun{catalogSync: s, state: &state, active: active, upstreamFiles: catalogSet{}}
+	return job.execute(ctx)
+}
+
+func (j *catalogRun) execute(ctx context.Context) (runRecord, error) {
+	state := j.state
+	j.tested = make(map[string]smokeResult)
+	outcome, err := j.apply(ctx)
 	record := &state.LastRun
 	record.Outcome = outcome
 	if err != nil {
 		record.Message = err.Error()
 	}
 	record.FinishedAt = time.Now().UTC()
-	state.signal(job.accounts, job.rejectedFiles)
-	if outcome == applied || outcome == partial || outcome == unchanged {
-		if len(active) > 0 {
-			record.Added = job.staged.difference(active)
-			record.Removed = active.difference(job.staged)
-		}
-		for name, c := range job.staged {
+	if j.unverified == nil {
+		state.signal(j.accounts, j.rejectedFiles)
+	}
+	if j.swapped || outcome == partial || outcome == unchanged {
+		for name, c := range j.staged {
 			f := state.Files[name]
 			f.SHA256 = digest(c.raw)
-			if f.ConfirmedSHA256 != f.SHA256 {
-				if err = writePrivateAtomic(filepath.Join(s.dir, name+".confirmed"), c.raw); err != nil {
+			if j.unverified == nil && f.ConfirmedSHA256 != f.SHA256 {
+				if err = writePrivateAtomic(filepath.Join(j.dir, name+".confirmed"), c.raw); err != nil {
 					return runRecord{}, err
 				}
 				f.ConfirmedSHA256 = f.SHA256
@@ -100,11 +110,11 @@ func (s *catalogSync) check(ctx context.Context, startedAt time.Time) (runRecord
 			state.Files[name] = f
 		}
 	}
-	if err = state.save(s.dir); err != nil {
+	if err = state.save(j.dir); err != nil {
 		return runRecord{}, err
 	}
-	if job.swapped {
-		if err = finishSwap(s.dir); err != nil {
+	if j.swapped && j.unverified == nil {
+		if err = finishSwap(j.dir); err != nil {
 			return runRecord{}, err
 		}
 	}
@@ -119,20 +129,22 @@ type catalogRun struct {
 	tested                        map[string]smokeResult
 	rejectedFiles                 []string
 	swapped                       bool
+	held                          holds
+	skipped                       error
+	skipOutcome                   runOutcome
 }
 
-func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
-	var skipped error
-	skipOutcome := rejected
+func (j *catalogRun) prepare(ctx context.Context) (runOutcome, error) {
+	j.skipOutcome = rejected
 	for _, spec := range catalogSources {
 		c, url, err := j.fetch(ctx, spec)
 		if err != nil {
 			if errors.Is(err, errFetch) {
-				skipOutcome = fetchFailed
+				j.skipOutcome = fetchFailed
 			}
-			skipped = fmt.Errorf("%s: %w", spec.name, err)
+			j.skipped = fmt.Errorf("%s: %w", spec.name, err)
 			if j.active[spec.name] == nil {
-				return skipOutcome, skipped
+				return j.skipOutcome, j.skipped
 			}
 			j.upstreamFiles[spec.name] = j.active[spec.name]
 			continue
@@ -164,7 +176,7 @@ func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
 				f.RejectedSHA256, f.RejectedAt = sha, f.FetchedAt
 			}
 			if f.FetchedAt.Sub(f.RejectedAt) < 24*time.Hour {
-				skipped = err
+				j.skipped = err
 				j.upstreamFiles[name] = prior
 				j.state.Files[name] = f
 				continue
@@ -174,8 +186,8 @@ func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
 		j.state.Files[name] = f
 	}
 	j.state.UnknownSections = j.upstreamFiles[generalFile].unknown
-	held := maps.Clone(j.state.Held)
-	for ref, h := range held {
+	j.held = maps.Clone(j.state.Held)
+	for ref, h := range j.held {
 		name := generalFile
 		switch ref.Section {
 		case "codex-client":
@@ -188,24 +200,41 @@ func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
 		}
 		entry := j.upstreamFiles.entry(ref)
 		if entry == nil || h.CoreAtHold != j.linked || h.EntrySHA256 != digest(entry) {
-			delete(held, ref)
+			delete(j.held, ref)
 		}
 	}
+	return "", nil
+}
+
+func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
+	if !j.swapped {
+		if outcome, err := j.prepare(ctx); err != nil {
+			return outcome, err
+		}
+	}
+	j.unverified = nil
 	for pass := 0; ; pass++ {
-		changed, err := j.stage(held)
-		if err != nil {
-			return rejected, err
+		changed := j.swapped
+		if !changed {
+			var err error
+			changed, err = j.stage()
+			if err != nil {
+				return rejected, err
+			}
 		}
 		failures, err := j.publish(ctx, changed)
+		if j.unverified != nil {
+			return fetchFailed, err
+		}
 		if len(failures) == 0 && err == nil {
-			j.state.Held = held
+			j.state.Held = j.held
 			switch {
-			case pass > 0 || changed && skipped != nil:
-				return partial, skipped
+			case pass > 0 || changed && j.skipped != nil:
+				return partial, j.skipped
 			case changed:
 				return applied, nil
-			case skipped != nil:
-				return skipOutcome, skipped
+			case j.skipped != nil:
+				return j.skipOutcome, j.skipped
 			default:
 				return unchanged, nil
 			}
@@ -219,19 +248,25 @@ func (j *catalogRun) apply(ctx context.Context) (runOutcome, error) {
 		if len(failures) == 0 || pass == 1 {
 			return rolledBack, err
 		}
-		maps.Copy(held, failures)
+		maps.Copy(j.held, failures)
 	}
 }
 
 func (j *catalogRun) publish(ctx context.Context, changed bool) (holds, error) {
 	served := j.before
 	if changed {
-		if err := beginSwap(j.dir, j.active, j.state); err != nil {
-			return nil, err
+		if !j.swapped {
+			if err := beginSwap(j.dir, j.active, j.state); err != nil {
+				return nil, err
+			}
+			j.swapped = true
 		}
-		j.swapped = true
 		failed, err := j.api.refresh(ctx)
 		if err != nil {
+			if len(failed) == 0 {
+				j.unverified = j
+				return nil, err
+			}
 			j.rejectedFiles = failed
 			failures := holds{}
 			for _, name := range failed {
@@ -248,13 +283,14 @@ func (j *catalogRun) publish(ctx context.Context, changed bool) (holds, error) {
 		}
 		served, err = j.api.served(ctx)
 		if err != nil {
+			j.unverified = j
 			return nil, err
 		}
 	}
 	return j.verify(ctx, served)
 }
 
-func (j *catalogRun) stage(held holds) (bool, error) {
+func (j *catalogRun) stage() (bool, error) {
 	dir := filepath.Join(j.dir, ".staging")
 	if err := privateCatalogDir(dir); err != nil {
 		return false, err
@@ -262,7 +298,7 @@ func (j *catalogRun) stage(held holds) (bool, error) {
 	j.staged = catalogSet{}
 	changed := false
 	for _, spec := range catalogSources {
-		c, err := j.upstreamFiles[spec.name].without(spec.name, held)
+		c, err := j.upstreamFiles[spec.name].without(spec.name, j.held)
 		if err != nil {
 			return false, err
 		}
@@ -279,11 +315,19 @@ func (j *catalogRun) stage(held holds) (bool, error) {
 
 func (j *catalogRun) rollback(ctx context.Context) error {
 	j.swapped = false
+	j.state.LastRun.Added = nil
+	j.state.LastRun.Removed = nil
 	restored, err := restoreCatalogs(j.dir, false)
 	if err != nil {
 		return err
 	}
 	if restored {
+		for name, c := range j.active {
+			f := j.state.Files[name]
+			f.SHA256 = digest(c.raw)
+			f.ConfirmedSHA256 = f.SHA256
+			j.state.Files[name] = f
+		}
 		if _, err = j.api.refresh(ctx); err != nil {
 			return fmt.Errorf("rollback: %w", err)
 		}
@@ -307,13 +351,20 @@ func (j *catalogRun) hold(ref modelRef, reason holdReason, detail string) heldMo
 func (j *catalogRun) verify(ctx context.Context, served map[string]bool) (holds, error) {
 	run := &j.state.LastRun
 	run.ServedMissing = nil
+	run.Added = nil
+	run.Removed = nil
 	routes := map[string][]modelRef{}
-	for _, ref := range j.staged.difference(j.active) {
+	existing := map[string][]modelRef{}
+	for _, ref := range j.staged.difference(nil) {
 		if ref.Section == "codex-client" {
 			continue
 		}
 		id := ref.route()
-		if !served[id] {
+		if j.active.entry(ref) != nil {
+			if served[id] && !j.before[id] {
+				existing[id] = append(existing[id], ref)
+			}
+		} else if !served[id] {
 			run.ServedMissing = append(run.ServedMissing, ref)
 		} else if !j.before[id] {
 			routes[id] = append(routes[id], ref)
@@ -321,7 +372,7 @@ func (j *catalogRun) verify(ctx context.Context, served map[string]bool) (holds,
 	}
 	for _, ref := range j.state.Pending {
 		id := ref.route()
-		if served[id] && j.staged.entry(ref) != nil && !slices.Contains(routes[id], ref) {
+		if served[id] && (ref.Section == "" || j.staged.entry(ref) != nil) && !slices.Contains(routes[id], ref) {
 			routes[id] = append(routes[id], ref)
 		}
 	}
@@ -329,6 +380,9 @@ func (j *catalogRun) verify(ctx context.Context, served map[string]bool) (holds,
 	var pending []modelRef
 	for _, id := range slices.Sorted(maps.Keys(served)) {
 		refs := routes[id]
+		if len(refs) == 0 {
+			refs = existing[id]
+		}
 		if j.before[id] && len(refs) == 0 {
 			continue
 		}
@@ -338,6 +392,9 @@ func (j *catalogRun) verify(ctx context.Context, served map[string]bool) (holds,
 			if ref.Section == "claude" || providerFor(ref.Section) == "codex" {
 				break
 			}
+		}
+		if !j.before[id] {
+			run.Added = append(run.Added, target)
 		}
 		result, done := j.tested[id]
 		if !done {
@@ -354,11 +411,20 @@ func (j *catalogRun) verify(ctx context.Context, served map[string]bool) (holds,
 				failures[ref] = j.hold(ref, smokeFailed, result.detail)
 			}
 		case smokeDeferred:
+			if len(refs) == 0 {
+				refs = []modelRef{target}
+			}
 			pending = append(pending, refs...)
 		}
 	}
 	if len(failures) == 0 {
 		j.state.Pending = pending
+		for _, ref := range j.active.difference(j.staged) {
+			id := ref.route()
+			if ref.Section != "codex-client" && j.before[id] && !served[id] {
+				run.Removed = append(run.Removed, modelRef{ref.Section, id})
+			}
+		}
 	}
 	return failures, nil
 }
