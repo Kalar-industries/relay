@@ -460,7 +460,7 @@ impl Worker {
                     _ = self.interrupted.changed() => self.report("", false),
                     result = api.check_catalog() => match result {
                         Ok(started) => {
-                            self.snapshot.catalog_check=Some(started);
+                            self.snapshot.catalog_check = Some(started);
                             self.report("", false);
                         }
                         Err(e) => self.report(format!("Catalog check failed. {e}"), true),
@@ -1064,8 +1064,11 @@ mod tests {
         };
         let state = |at: &str| {
             serde_json::from_value(json!({
-            "version":2, "last_run":{"started_at":at,"finished_at":at,"outcome":"applied"}, "held":{}
-        })).unwrap()
+                "version": 2,
+                "last_run": {"started_at": at, "finished_at": at, "outcome": "applied"},
+                "held": {}
+            }))
+            .unwrap()
         };
         snapshot.update_catalog(Some(state("2026-12-26T00:59:59Z")));
         assert!(snapshot.catalog_check.is_some());
