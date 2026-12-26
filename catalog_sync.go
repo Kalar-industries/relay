@@ -55,11 +55,23 @@ func (s *catalogSync) start(ctx context.Context) (*catalogCheck, bool) {
 	return check, false
 }
 
-func (s *catalogSync) check(ctx context.Context, startedAt time.Time) (runRecord, error) {
+func (s *catalogSync) check(ctx context.Context, startedAt time.Time) (record runRecord, err error) {
 	if err := privateCatalogDir(s.dir); err != nil {
 		return runRecord{}, err
 	}
 	defer os.RemoveAll(filepath.Join(s.dir, ".staging"))
+	defer func() {
+		if err == nil {
+			return
+		}
+		state, readErr := readSyncState(s.dir, s.linked)
+		if readErr != nil {
+			return
+		}
+		record = runRecord{StartedAt: startedAt, FinishedAt: time.Now().UTC(), Outcome: rejected, Message: withoutPath(err).Error()}
+		state.LastRun = record
+		err = errors.Join(err, state.save(s.dir))
+	}()
 	if job := s.unverified; job != nil {
 		job.state.LastRun = runRecord{StartedAt: startedAt}
 		return job.execute(ctx)
@@ -167,14 +179,14 @@ func (j *catalogRun) prepare(ctx context.Context) (runOutcome, error) {
 		return fetchFailed, err
 	}
 	j.accounts = accounts
+	published := servedRoutes(j.active.difference(nil), j.before, accounts)
 	for name, prior := range j.active {
 		next := j.upstreamFiles[name]
 		if prior == next {
 			continue
 		}
 		f := j.state.Files[name]
-		if err = prior.guard(next, j.before); err != nil {
-			sha := digest(next.raw)
+		if sha, err := prior.guard(next, published); err != nil {
 			if f.RejectedSHA256 != sha {
 				f.RejectedSHA256, f.RejectedAt = sha, f.FetchedAt
 			}
@@ -329,6 +341,9 @@ func (j *catalogRun) rollback(ctx context.Context) error {
 		return err
 	}
 	if restored {
+		if len(j.active) == 0 {
+			clear(j.state.Files)
+		}
 		for name, c := range j.active {
 			f := j.state.Files[name]
 			f.SHA256 = digest(c.raw)

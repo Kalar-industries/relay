@@ -192,24 +192,38 @@ func (ref modelRef) route() string {
 	}
 }
 
-func (c *catalog) guard(next *catalog, served map[string]bool) error {
-	for section, ids := range c.sections {
-		count, missing := 0, 0
-		for _, id := range ids {
+func (c *catalog) guard(next *catalog, served map[string][]string) (string, error) {
+	var missing []modelRef
+	var reason error
+	for _, section := range slices.Sorted(maps.Keys(c.sections)) {
+		if section == "codex-client" {
+			continue
+		}
+		count := 0
+		var removed []string
+		for _, id := range c.sections[section] {
 			ref := modelRef{section, id}
-			if section == "codex-client" || !served[ref.route()] {
+			if len(served[ref.route()]) == 0 {
 				continue
 			}
 			count++
 			if next.entries[ref] == nil {
-				missing++
+				removed = append(removed, id)
 			}
 		}
-		if count > 0 && len(next.sections[section]) == 0 || count >= 5 && missing*5 > count {
-			return fmt.Errorf("%s lost %d of %d models", section, missing, count)
+		if count > 0 && len(next.sections[section]) == 0 || count >= 5 && len(removed)*5 > count {
+			reason = fmt.Errorf("%s lost %d of %d models", section, len(removed), count)
+			slices.Sort(removed)
+			for _, id := range removed {
+				missing = append(missing, modelRef{section, id})
+			}
 		}
 	}
-	return nil
+	if reason == nil {
+		return "", nil
+	}
+	raw, _ := json.Marshal(missing)
+	return digest(raw), reason
 }
 
 func (c *catalog) without(name string, held holds) (*catalog, error) {

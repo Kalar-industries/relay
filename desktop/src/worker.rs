@@ -296,11 +296,13 @@ struct Server {
 impl Snapshot {
     fn update_catalog(&mut self, catalog: Option<files::ModelCatalog>) {
         if !self.running
-            || (self.catalog_check.is_some()
-                && catalog
-                    .as_ref()
-                    .and_then(|state| state.last_run.started_at.parse::<DateTime<Utc>>().ok())
-                    >= self.catalog_check)
+            || self.catalog_check.is_some_and(|started| {
+                Utc::now() - started >= chrono::Duration::minutes(10)
+                    || catalog
+                        .as_ref()
+                        .and_then(|state| state.last_run.started_at.parse::<DateTime<Utc>>().ok())
+                        .is_some_and(|at| at >= started)
+            })
         {
             self.catalog_check = None;
         }

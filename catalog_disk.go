@@ -144,5 +144,5 @@ func restoreCatalogs(dir string, restoreState bool) (bool, error) {
 			return false, err
 		}
 	}
-	return emptyErr != nil, finishSwap(dir)
+	return true, finishSwap(dir)
 }
