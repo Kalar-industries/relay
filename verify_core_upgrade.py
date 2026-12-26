@@ -1,6 +1,7 @@
 """Exercise the host script with a temporary HOME, simulated tools and a loopback proxy."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -24,8 +25,43 @@ case "${0##*/} $1" in
             echo '    catalog_sections_test.go:1: LAUNCHER_UPDATE_NEEDED future'
             exit 1
         fi ;;
-    'launchctl print') [[ -z ${UNLOADED:-} ]] ;;
-    'lsof '*) exit 1 ;;
+    'launchctl print')
+        [[ -z ${UNLOADED:-} ]] || exit 1
+        echo "    pid = 100"
+        echo "    path = $HOME/Library/LaunchAgents/com.kalar-industries.relay.plist" ;;
+    'launchctl bootout') touch "$HOME/stopped" ;;
+    'launchctl bootstrap')
+        [[ -f "$HOME/stopped" && $3 == "$HOME/Library/LaunchAgents/com.kalar-industries.relay.plist" ]]
+        [[ $(cat "$HOME/Applications/Relay.app/marker") == old ]]
+        [[ $(cat "$HOME/Library/Application Support/Relay/catalog-sync/models.json") == old ]]
+        rm "$HOME/stopped" ;;
+    'mv '*)
+        if [[ $1 == */catalog-sync || $2 == */catalog-sync ]]; then
+            [[ -f "$HOME/stopped" ]] || exit 3
+        fi
+        /bin/mv "$@" ;;
+    'ps '*)
+        echo "100 1 /Applications/Relay.app/Contents/MacOS/relay"
+        echo "101 100 /Applications/Relay.app/Contents/MacOS/cpa-launcher"
+        echo "102 1 gateway"
+        echo "103 1 client" ;;
+    'lsof '*)
+        echo "p100"
+        echo "n127.0.0.1:50001->127.0.0.1:$PORT"
+        echo "p101"
+        echo "n127.0.0.1:$PORT->127.0.0.1:50001"
+        case $(grep -c '^lsof ' "$LOG") in
+            1)
+                echo "n127.0.0.1:$PORT->127.0.0.1:50002"
+                echo "p103"
+                echo "n127.0.0.1:50002->127.0.0.1:$PORT" ;;
+            2)
+                echo "p102"
+                echo "n127.0.0.1:18318->127.0.0.1:50003" ;;
+            3) ;;
+            *) exit 2 ;;
+        esac ;;
+    'sleep '*) ;;
     'ditto '*) cp -R "$1" "$2" ;;
 esac
 """
@@ -83,7 +119,7 @@ def verify(home, server):
     (app / "marker").write_text("old")
     (repo / "dist/Relay.app/marker").write_text("new")
     (tools / "python3").symlink_to(sys.executable)
-    for name in ("git", "go", "codesign", "launchctl", "nice", "lsof", "ditto"):
+    for name in ("git", "go", "codesign", "launchctl", "nice", "lsof", "ditto", "ps", "sleep", "mv"):
         (tools / name).write_text(TOOLS)
         (tools / name).chmod(0o755)
     (data / "config.yaml").write_text(json.dumps({
@@ -94,7 +130,7 @@ def verify(home, server):
 
     def run(mode="--apply", ok=True, **options):
         calls.write_text("")
-        env = {"PATH": f"{tools}:/usr/bin:/bin", "HOME": str(home), "LOG": str(calls)}
+        env = {"PATH": f"{tools}:/usr/bin:/bin", "HOME": str(home), "LOG": str(calls), "PORT": str(server.server_port)}
         result = subprocess.run([script, mode], env=env | options, text=True,
                                 capture_output=True, timeout=15)
         assert (result.returncode == 0) == ok, (result.stdout, result.stderr)
@@ -111,13 +147,18 @@ def verify(home, server):
     assert "make desktop" not in calls.read_text() and "kickstart" not in calls.read_text()
     print("PASS section drift stops before build and restart")
 
+    stale = app.parent / ".relay-upgrade.stale"
+    (stale / "backup.app").mkdir(parents=True)
+    (stale / "backup.app/marker").write_text("stale")
+    os.utime(stale, (1, 1))
     backup = app.parent / ".relay-upgrade.interrupted"
     backup.mkdir()
     app.rename(backup / "original.app")
     run(ok=False, UNLOADED="1")
     assert (app / "marker").read_text() == "old"
     assert "launchctl print" in calls.read_text() and "kickstart" not in calls.read_text()
-    print("PASS missing app recovery and unloaded service preflight")
+    assert not list(app.parent.glob(".relay-upgrade.*"))
+    print("PASS newest backup recovery, stale backup cleanup and unloaded service preflight")
 
     server.models = ["fallback", "claude-haiku-demo"]
     server.upgrade = None
@@ -126,6 +167,11 @@ def verify(home, server):
     log = calls.read_text()
     assert "git push" in log and log.count("launchctl kickstart") == 2, log
     assert f"-iTCP:{server.server_port}" in log and "18318-18320" in log
+    assert log.count("lsof ") == 3 and log.count("sleep 5") == 2 and "-Fpn" in log, log
+    assert log.index("launchctl bootout") < log.index("failed-catalog") < log.index("launchctl bootstrap") < log.rindex("launchctl kickstart")
+    assert not (home / "stopped").exists()
+    print("PASS drain waits for external client and gateway, ignores Relay keep-alive")
+    print("PASS bootout precedes catalog restore, bootstrap follows full rollback")
     assert server.selected == "claude-haiku-demo"
     assert (app / "marker").read_text() == "old"
     assert {p.name: p.read_bytes() for p in catalog.iterdir()} == original
@@ -138,11 +184,13 @@ def verify(home, server):
         run(ok=False)
         assert "git push" not in calls.read_text()
         assert {p.name: p.read_bytes() for p in catalog.iterdir()} == original
+    (stale / "original.app").mkdir(parents=True)
     server.models = ["fallback"]
     server.held, server.upgrade = {"other/id": {"section": "other", "id": "id"}}, None
     run()
     assert server.selected == "fallback" and "git push" in calls.read_text()
     assert (app / "marker").read_text() == "new"
+    assert not list(app.parent.glob(".relay-upgrade.*"))
     assert run("--check").strip() == "NO_UPGRADE_NEEDED"
     print("PASS signal and hold checks, unrelated hold allowed, first model fallback")
 
