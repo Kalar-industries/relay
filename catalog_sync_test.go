@@ -62,7 +62,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 			fmt.Fprintf(w, `{"files":%s}`, f.accounts)
 		case "/v8/management/models/refresh":
 			raw, err := os.ReadFile(filepath.Join(dir, generalFile))
-			if err != nil || r.Method != "POST" {
+			if err != nil && !os.IsNotExist(err) || r.Method != "POST" {
 				t.Error("missing catalog or invalid method")
 			}
 			f.refreshes = append(f.refreshes, string(raw))
@@ -402,7 +402,7 @@ func TestRemovalGuardExpiresPerFile(t *testing.T) {
 	f.files[devinFile] = `{"devin":[{"id":"worker"},{"id":"another"}]}`
 	state := f.checkRun(t, partial)
 	file := state.Files[generalFile]
-	if file.RejectedSHA256 != digest([]byte(f.files[generalFile])) || state.Files[devinFile].SHA256 != digest([]byte(f.files[devinFile])) || file.SHA256 == file.RejectedSHA256 {
+	if file.RejectedSHA256 == "" || state.Files[devinFile].SHA256 != digest([]byte(f.files[devinFile])) || file.SHA256 == file.RejectedSHA256 {
 		t.Fatal(state.Files)
 	}
 	f.checkRun(t, rejected)
@@ -411,8 +411,17 @@ func TestRemovalGuardExpiresPerFile(t *testing.T) {
 	if err := state.save(f.dir); err != nil {
 		t.Fatal(err)
 	}
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"a"},{"id":"b"},{"id":"d"}]`})
+	changed := f.checkRun(t, rejected)
+	if !changed.Files[generalFile].RejectedAt.After(file.RejectedAt) {
+		t.Fatal("different removals reused the old interval")
+	}
+	if err := state.save(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	f.files[generalFile] = testModels(map[string]string{"claude": `[{"id":"a"},{"id":"b"},{"id":"c"}]`, "gemini": `[{"id":"added"}]`})
 	state = f.checkRun(t, applied)
-	if state.Files[generalFile].SHA256 != file.RejectedSHA256 || state.Files[generalFile].RejectedSHA256 != "" {
+	if state.Files[generalFile].SHA256 != digest([]byte(f.files[generalFile])) || state.Files[generalFile].RejectedSHA256 != "" {
 		t.Fatal(state.Files)
 	}
 }
@@ -574,5 +583,31 @@ func TestSyncPendingSurvivesMissingRoute(t *testing.T) {
 		if len(state.Pending) != 0 {
 			t.Fatal(state)
 		}
+	}
+}
+
+func TestSyncRecordsEarlyFailure(t *testing.T) {
+	f := newSyncFixture(t)
+	writePrivate(t, filepath.Join(f.dir, generalFile), []byte("{"))
+	check, _ := f.start(t.Context())
+	<-check.done
+	state, err := readSyncState(f.dir, f.linked)
+	run := state.LastRun
+	if err != nil || !run.StartedAt.Equal(check.startedAt) || run.FinishedAt.IsZero() || run.Message == "" || run.Outcome != rejected {
+		t.Fatal(run, err)
+	}
+}
+
+func TestSyncFirstRunRollbackRefreshesEmbeddedCatalog(t *testing.T) {
+	f := newSyncFixture(t)
+	for name := range f.files {
+		if err := os.Remove(filepath.Join(f.dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.rejectFirst = true
+	f.checkRun(t, rolledBack)
+	if len(f.refreshes) != 2 || f.refreshes[1] != "" {
+		t.Fatal(f.refreshes)
 	}
 }

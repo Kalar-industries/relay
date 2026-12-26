@@ -1059,7 +1059,7 @@ mod tests {
     fn catalog_check_waits_for_requested_run() {
         let mut snapshot = Snapshot {
             running: true,
-            catalog_check: Some("2026-12-26T01:00:00Z".parse().unwrap()),
+            catalog_check: Some(Utc::now()),
             ..Default::default()
         };
         let state = |at: &str| {
@@ -1070,10 +1070,24 @@ mod tests {
             }))
             .unwrap()
         };
-        snapshot.update_catalog(Some(state("2026-12-26T00:59:59Z")));
+        let started = snapshot.catalog_check.unwrap();
+        snapshot.update_catalog(Some(state(
+            &(started - chrono::Duration::seconds(1)).to_rfc3339(),
+        )));
         assert!(snapshot.catalog_check.is_some());
         assert!(!snapshot.busy);
-        snapshot.update_catalog(Some(state("2026-12-26T01:00:00Z")));
+        snapshot.update_catalog(Some(state(&started.to_rfc3339())));
+        assert!(snapshot.catalog_check.is_none());
+    }
+
+    #[test]
+    fn catalog_check_times_out_if_state_never_updates() {
+        let mut snapshot = Snapshot {
+            running: true,
+            catalog_check: Some(Utc::now() - chrono::Duration::minutes(11)),
+            ..Default::default()
+        };
+        snapshot.update_catalog(None);
         assert!(snapshot.catalog_check.is_none());
     }
 
